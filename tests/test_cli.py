@@ -383,7 +383,15 @@ class ExitCodeTests(CliTestCase):
     def test_web_dispatch(self):
         with patch("bunkrdl.web.serve") as serve:
             self.assertEqual(self.run_cli("web", "--port", "9876")[0], 0)
-            serve.assert_called_once_with(self.config, port=9876)
+            serve.assert_called_once_with(self.config, port=9876, open_browser=False)
+
+    def test_web_open_flag_is_forwarded(self):
+        with patch("bunkrdl.web.serve") as serve:
+            self.assertEqual(self.run_cli("web", "--open")[0], 0)
+            serve.assert_called_once_with(self.config, port=None, open_browser=True)
+            serve.reset_mock()
+            self.assertEqual(self.run_cli("web", "--open", "--port", "8123")[0], 0)
+            serve.assert_called_once_with(self.config, port=8123, open_browser=True)
 
     def test_web_invalid_port(self):
         self.assertEqual(self.run_cli("web", "--port", "70000")[0], 2)
