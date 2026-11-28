@@ -1,15 +1,27 @@
 """Default configuration (DESIGN 3) with optional config.toml overrides."""
 from __future__ import annotations
 
+import json
 import os
+import tempfile
+import threading
 import tomllib
 from dataclasses import dataclass, field, fields
+from datetime import date, time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
+
+_INTEGER_LIMITS = {"image_concurrency": 6, "video_concurrency": 3, "web_port": 65535}
+_POSITIVE_NUMBERS = {"web_request_interval", "web_cooldown", "api_timeout", "read_timeout"}
+_ENDPOINTS = {"api_url", "sign_url"}
+EDITABLE_CONFIG_KEYS = frozenset({"download_root", "domains", *_INTEGER_LIMITS,
+                                  *_POSITIVE_NUMBERS, *_ENDPOINTS})
+_SAVE_LOCK = threading.Lock()
 
 
 def default_home() -> Path:
@@ -83,15 +95,109 @@ class Config:
     web_port: int = 8765
 
 
+def config_path(path=None) -> Path:
+    return Path(path) if path is not None else _home() / "config.toml"
+
+
+def _config_from(data):
+    known = {f.name for f in fields(Config)}
+    return Config(**{key: value for key, value in data.items() if key in known})
+
+
 def load_config(path: str | os.PathLike | None = None) -> Config:
-    """Load defaults, then override with keys from a TOML file if given or if <BUNKRDL_HOME>/config.toml exists."""
-    cfg = Config()
-    p = Path(path) if path else _home() / "config.toml"
+    """Load defaults, then override with keys from a TOML file if it exists."""
+    p = config_path(path)
     if p.is_file():
-        with open(p, "rb") as fh:
-            data = tomllib.load(fh)
-        known = {f.name for f in fields(Config)}
-        for key, value in data.items():
-            if key in known:
-                setattr(cfg, key, value)
-    return cfg
+        with p.open("rb") as fh:
+            return _config_from(tomllib.load(fh))
+    return Config()
+
+
+def _nonempty_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _http_url(value):
+    if not _nonempty_text(value) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return False
+    try:
+        url = urlsplit(value)
+        port = url.port
+        return (url.scheme in ("http", "https") and bool(url.hostname)
+                and "\\" not in url.netloc and (port is None or port > 0))
+    except ValueError:
+        return False
+
+
+def _validate_overrides(updates):
+    if not isinstance(updates, dict):
+        raise ValueError("配置更新必须是字典")
+    for key, value in updates.items():
+        if key not in EDITABLE_CONFIG_KEYS:
+            raise ValueError(f"不可编辑的配置项：{key}")
+        if key in _INTEGER_LIMITS:
+            maximum = _INTEGER_LIMITS[key]
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{key} 必须是 1 到 {maximum} 之间的整数")
+        elif key in _POSITIVE_NUMBERS:
+            if type(value) not in (int, float) or not 0 < value < float("inf"):
+                raise ValueError(f"{key} 必须是有限正数")
+        elif key in _ENDPOINTS:
+            if not _http_url(value):
+                raise ValueError(f"{key} 必须是有效的 HTTP 或 HTTPS URL")
+        elif key == "domains":
+            if not isinstance(value, list) or not value or not all(map(_nonempty_text, value)):
+                raise ValueError("domains 必须是由非空字符串组成的非空列表")
+        elif not _nonempty_text(value):
+            raise ValueError(f"{key} 必须是非空字符串")
+
+
+def _toml_string(value):
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _toml_value(value):
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_toml_value, value)) + "]"
+    if isinstance(value, dict):
+        entries = (f"{_toml_string(k)} = {_toml_value(v)}" for k, v in value.items())
+        return "{" + ", ".join(entries) + "}"
+    raise ValueError("配置包含无法写入 TOML 的值")
+
+
+def save_config_overrides(updates: dict, path=None) -> Config:
+    _validate_overrides(updates)
+    p = config_path(path)
+    with _SAVE_LOCK:
+        try:
+            with p.open("rb") as fh:
+                data = tomllib.load(fh)
+        except FileNotFoundError:
+            data = {}
+        data.update(updates)
+        try:
+            content = "".join(f"{_toml_string(k)} = {_toml_value(v)}\n" for k, v in data.items()).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("配置包含无法写入 TOML 的 Unicode 字符") from error
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=p.parent, prefix=f".{p.name}.", delete=False) as fh:
+                temp_path = Path(fh.name)
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temp_path, p)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        return _config_from(data)

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bunkrdl.models import Album, AlbumFile, FileRecord
+from bunkrdl.models import Album, AlbumFile, FileRecord, STATUSES
 from bunkrdl.store import Store
 
 
@@ -42,6 +42,160 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(summary.counts['pending'], 2)
         self.assertEqual(summary.counts['done'], 0)
         self.assertIsNotNone(summary.added_at)
+
+    def test_sqlite_pragmas_and_indexes(self):
+        db = self.store._db
+        pragmas = {'journal_mode': 'wal', 'synchronous': 1, 'temp_store': 2, 'busy_timeout': 5000}
+        for name, expected in pragmas.items():
+            self.assertEqual(db.execute(f'PRAGMA {name}').fetchone()[0], expected)
+        for name, columns in {
+            'idx_files_album_status': ['album_id', 'status'],
+            'idx_files_album_kind': ['album_id', 'kind'],
+            'idx_files_local_path': ['local_path'],
+        }.items():
+            self.assertEqual([row['name'] for row in db.execute(f'PRAGMA index_info({name})')], columns)
+        with closing(Store(':memory:')) as memory:
+            self.assertEqual(memory._db.execute('PRAGMA journal_mode').fetchone()[0], 'memory')
+
+    def test_single_file_and_album_counts(self):
+        self.store.upsert_album(Album('b', '另一册', 'url', [AlbumFile('1', '另一文件', 's', 'url')]))
+        self.store.update_file('a', '1', status='exported')
+        self.assertEqual(self.store.get_file('a', '1'), self.store.list_files('a')[0])
+        self.assertEqual(self.store.get_file('b', '1').name, '另一文件')
+        self.assertIsNone(self.store.get_file('b', '2'))
+        self.assertEqual(self.store.album_counts('a'), {**dict.fromkeys(STATUSES, 0), 'pending': 1, 'exported': 1})
+        self.assertEqual(self.store.album_counts('missing'), dict.fromkeys(STATUSES, 0))
+
+    def test_large_album_sql_filters_and_pagination(self):
+        states = ('pending', 'downloading', 'failed', 'exported', 'done', 'skipped')
+        files = [AlbumFile(str(i), f'File-{i % 31:02}.bin', 's', 'url',
+                           kind=('video', 'image', 'other')[(i // 6) % 3],
+                           size=i % 17 if i % 5 else None) for i in range(5007)]
+        self.store.upsert_album(Album('large', '大相册', 'url', files))
+        self.store.update_files(('large', file.file_id, {'status': states[i % 6]})
+                                for i, file in enumerate(files))
+        with patch.object(self.store, 'list_files', side_effect=AssertionError('unexpected album scan')):
+            self.assertEqual(self.store.query_files('large')['total_filtered'], len(files))
+            clamped = self.store.query_files('large', page=999, page_size=900)
+            self.assertEqual((clamped['page'], clamped['page_size'], clamped['pages']), (11, 500, 11))
+            self.assertEqual([r.file_id for r in clamped['items']], [f.file_id for f in files[5000:]])
+            first = self.store.query_files('large', page=0, page_size=0)
+            self.assertEqual((first['page'], first['page_size'], first['items'][0].file_id), (1, 1, '0'))
+
+            for filter_by, match in {
+                'all': lambda file, status: True,
+                'image': lambda file, status: file.kind != 'video',
+                'video': lambda file, status: file.kind == 'video',
+                'unfinished': lambda file, status: status not in ('done', 'skipped'),
+                **{state: lambda file, status, state=state: status == state for state in states[2:]},
+            }.items():
+                with self.subTest(filter_by=filter_by):
+                    expected = [f.file_id for i, f in enumerate(files)
+                                if match(f, states[i % 6]) and 'file-0' in f.name.lower()]
+                    rows = self.store.query_files('large', filter_by=filter_by, search='fILE-0')
+                    self.assertEqual(rows['total_filtered'], len(expected))
+                    self.assertEqual([r.file_id for r in rows['items']], expected[:100])
+                    self.assertEqual(self.store.query_file_ids('large', filter_by=filter_by, search='fILE-0'),
+                                     expected)
+
+            for sort_by, key in {
+                'size': lambda file: file.size or 0,
+                'status': lambda file: int(file.file_id) % 6,
+                'name': lambda file: file.name.lower(),
+            }.items():
+                for direction in (1, -1):
+                    with self.subTest(sort_by=sort_by, direction=direction):
+                        by_name = sorted(files, key=lambda file: file.name.lower())
+                        ordered = sorted(by_name, key=key, reverse=direction == -1)
+                        page = self.store.query_files('large', sort_by=sort_by, sort_dir=direction,
+                                                      page=2, page_size=87)
+                        self.assertEqual([r.file_id for r in page['items']],
+                                         [f.file_id for f in ordered[87:174]])
+
+    def test_literal_search_and_invalid_query_options(self):
+        files = [AlbumFile('hit', 'Straße_%\\.txt', 's', 'url'),
+                 AlbumFile('other', 'STRASSEab.txt', 's', 'url')]
+        self.store.upsert_album(Album('literal', '字面匹配', 'url', files))
+        for search in ('_', '%', '\\', 'STRASSE_%\\'):
+            with self.subTest(search=search):
+                page = self.store.query_files('literal', search=search)
+                self.assertEqual([r.file_id for r in page['items']], ['hit'])
+                self.assertEqual(self.store.query_file_ids('literal', search=search), ['hit'])
+        injected = "' OR 1=1 --"
+        self.assertEqual(self.store.query_files('literal', search=injected, page=3),
+                         {'items': [], 'total_filtered': 0, 'page': 1, 'page_size': 100, 'pages': 1})
+        self.assertEqual(self.store.query_file_ids('literal', search=injected), [])
+        for query in (self.store.query_files, self.store.query_file_ids):
+            with self.assertRaises(ValueError):
+                query('a', filter_by=injected)
+        with self.assertRaises(ValueError):
+            self.store.query_files('a', sort_by=injected)
+        with self.assertRaises(ValueError):
+            self.store.query_files('a', sort_dir=0)
+
+    def test_claims_normalize_paths_and_use_index(self):
+        path = self.path.parent / 'Straße' / '电影.MP4'
+        self.store.update_file('a', '1', local_path=str(path))
+        self.store.set_album_hidden('a', True)
+        self.store.upsert_album(Album('b', '另一册', 'url', [AlbumFile('1', '同名', 's', 'url')]))
+        candidate = path.as_posix().upper()
+        statements = []
+        self.store._db.set_trace_callback(statements.append)
+        try:
+            self.assertTrue(self.store.is_local_path_claimed(candidate, exclude=('b', '1')))
+            self.assertFalse(self.store.is_local_path_claimed(candidate, exclude=('a', '1')))
+        finally:
+            self.store._db.set_trace_callback(None)
+        for statement in statements:
+            plan = [row['detail'] for row in self.store._db.execute('EXPLAIN QUERY PLAN ' + statement)]
+            self.assertFalse(any('SCAN files' in detail for detail in plan), plan)
+            self.assertEqual(sum('SEARCH files USING INDEX idx_files_local_path_key' in detail
+                                 for detail in plan), 2, plan)
+
+        relative = 'legacy/./电影.MP4'
+        self.store.update_file('b', '1', local_path=relative)
+        self.assertTrue(self.store.is_local_path_claimed(str(Path(relative).absolute()).upper()))
+        self.store.update_file('b', '1', local_path=None)
+        self.assertFalse(self.store.is_local_path_claimed(relative))
+
+    def test_path_key_migration_and_legacy_writes(self):
+        first = self.path.parent / 'First.bin'
+        replacement = first.with_name('Second.bin')
+        self.store.close()
+        with closing(sqlite3.connect(self.path)) as db:
+            with db:
+                db.execute('DROP TRIGGER invalidate_file_path_key')
+                db.execute('DROP INDEX idx_files_local_path_key')
+                db.execute('ALTER TABLE files DROP COLUMN local_path_key')
+                db.execute("UPDATE files SET local_path=? WHERE album_id='a' AND file_id='1'", (str(first),))
+        self.store = Store(self.path)
+        self.assertTrue(self.store.is_local_path_claimed(str(first)))
+        with closing(sqlite3.connect(self.path)) as db:
+            with db:
+                db.execute("UPDATE files SET local_path=? WHERE album_id='a' AND file_id='1'", (str(replacement),))
+        self.assertFalse(self.store.is_local_path_claimed(str(first)))
+        self.assertTrue(self.store.is_local_path_claimed(str(replacement).upper()))
+
+    def test_upsert_album_diff_counts_and_preserves_existing_state(self):
+        self.store.update_file('a', '1', status='done', attempts=3, local_path='saved')
+        self.store.set_album_hidden('a', True)
+        self.store.set_album_dest('a', 'target')
+        before = self.store.get_file('a', '1')
+        self.album.files[0].name = '更新.mp4'
+        self.album.files.append(AlbumFile('3', '新增.txt', 's', 'url'))
+        self.assertEqual(self.store.upsert_album_diff(self.album), {'total': 3, 'added': 1, 'existing': 2})
+        self.assertEqual(self.store.upsert_album_diff(self.album), {'total': 3, 'added': 0, 'existing': 3})
+        after = self.store.get_file('a', '1')
+        self.assertEqual((after.name, after.status, after.attempts, after.local_path, after.updated_at),
+                         ('更新.mp4', 'done', 3, 'saved', before.updated_at))
+        self.assertEqual(self.store.get_album_dest('a'), 'target')
+        self.assertEqual(len(self.store.list_albums()), 1)
+        invalid = Album('invalid', '无效', 'url', [AlbumFile('1', '正常', 's', 'url'),
+                                                  AlbumFile('2', None, 's', 'url')])
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.upsert_album_diff(invalid)
+        self.assertIsNone(self.store.get_album('invalid'))
+        self.assertIsNone(self.store.get_file('invalid', '1'))
 
     def test_old_database_migration_preserves_records(self):
         self.store.update_file('a', '1', status='done', attempts=4, local_path='old/file')

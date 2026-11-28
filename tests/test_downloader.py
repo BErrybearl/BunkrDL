@@ -9,6 +9,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
@@ -16,7 +17,8 @@ from urllib3 import exceptions as urllib3_errors
 
 from bunkrdl.config import Config
 from bunkrdl.downloader import (DownloadStopped, download_file, run_queue,
-                                _completed_local, _partial_paths)
+                                _completed_local, _partial_paths, _target)
+from bunkrdl.jobqueue import _StoreLease
 from bunkrdl.names import safe_name
 from bunkrdl.names import unique_names
 from bunkrdl.resolver import BunkrClient
@@ -1184,6 +1186,33 @@ class DownloaderTests(unittest.TestCase):
 
 
 class ReservationTests(unittest.TestCase):
+    def test_target_checks_candidates_without_scanning_other_albums(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = Store(':memory:')
+            self.addCleanup(store.close)
+            store.upsert_album(Album('a', '当前册', 'url', [
+                AlbumFile('1', 'same.bin', 's', 'url'), AlbumFile('2', 'same (3).bin', 's', 'url')]))
+            store.upsert_album(Album('b', '隐藏册', 'url', [AlbumFile('1', 'old.bin', 's', 'url')]))
+            store.set_album_hidden('b', True)
+            store.update_file('b', '1', local_path=str(root / 'SAME (2).BIN'))
+            record = store.get_file('a', '1')
+            (root / 'same.bin').write_bytes(b'existing')
+
+            with (patch.object(store, 'list_albums', side_effect=AssertionError('unexpected album scan')),
+                  patch.object(store, 'list_files', wraps=store.list_files) as list_files,
+                  patch.object(store, 'is_local_path_claimed', wraps=store.is_local_path_claimed) as claims):
+                path = _target(_StoreLease(store), record, directory)
+                list_files.assert_called_once_with('a')
+                self.assertEqual([call.args[0] for call in claims.call_args_list],
+                                 [str(root / f'same ({i}).bin') for i in (2, 3, 4)])
+                self.assertTrue(all(call.kwargs == {'exclude': ('a', '1')} for call in claims.call_args_list))
+            self.assertEqual(path, root / 'same (4).bin')
+            self.assertEqual((root / 'same.bin').read_bytes(), b'existing')
+
+            legacy_store = SimpleNamespace(list_albums=store.list_albums, list_files=store.list_files)
+            self.assertEqual(_target(_StoreLease(legacy_store), record, directory), path)
+
     def test_parallel_same_names_reserve_distinct_paths_before_network(self):
         from bunkrdl import downloader
         with tempfile.TemporaryDirectory() as directory:
@@ -1259,7 +1288,6 @@ class ReservationTests(unittest.TestCase):
             claimed = Path(directory).resolve() / 'same.bin'
             store.update_file('a', '1', local_path=str(claimed))
             store.set_album_hidden('a', True)
-            from bunkrdl.downloader import _target
             self.assertEqual(_target(store, store.list_files('b')[0], directory).name, 'same (2).bin')
 
 

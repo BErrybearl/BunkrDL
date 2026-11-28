@@ -4,11 +4,32 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from dataclasses import asdict, fields
+from dataclasses import fields
 from pathlib import Path
 
 from .models import Album, AlbumFile, AlbumSummary, FileRecord, STATUSES
 from .worktypes import WorkItem, ACTIONS, WORK_STATES, LANE_IMAGE, LANE_VIDEO
+
+_FILE_COLUMNS = ', '.join(field.name for field in fields(FileRecord))
+_FILE_FILTERS = {
+    'all': '', 'image': "kind != 'video'", 'video': "kind = 'video'",
+    'unfinished': "status NOT IN ('done', 'skipped')",
+    **{status: f"status = '{status}'" for status in ('failed', 'exported', 'done', 'skipped')},
+}
+_FILE_SORTS = {
+    'name': 'LOWER(name)', 'size': 'COALESCE(size, 0)',
+    'status': "CASE status WHEN 'pending' THEN 0 WHEN 'downloading' THEN 1 "
+              "WHEN 'failed' THEN 2 WHEN 'exported' THEN 3 WHEN 'done' THEN 4 "
+              "WHEN 'skipped' THEN 5 ELSE 9 END",
+}
+
+
+def _path_key(path):
+    return str(Path(path).absolute()).casefold()
+
+
+def _absolute_path_key(path):
+    return _path_key(path) if path and Path(path).is_absolute() else None
 
 
 class Store:
@@ -19,7 +40,14 @@ class Store:
         self._lock = threading.RLock()
         self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        self._db.create_function('path_key', 1, _path_key)
+        self._db.create_function('casefold', 1, str.casefold, deterministic=True)
         with self._lock, self._db:
+            self._db.execute('PRAGMA busy_timeout=5000')
+            if str(db_path) != ':memory:':
+                self._db.execute('PRAGMA journal_mode=WAL').fetchone()
+            self._db.execute('PRAGMA synchronous=NORMAL')
+            self._db.execute('PRAGMA temp_store=MEMORY')
             self._db.executescript("""
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS albums (
@@ -41,12 +69,34 @@ class Store:
                     state TEXT NOT NULL DEFAULT 'queued', lane TEXT NOT NULL,
                     created_at REAL NOT NULL, UNIQUE(album_id, file_id)
                 );
+                CREATE INDEX IF NOT EXISTS idx_files_album_status ON files(album_id, status);
+                CREATE INDEX IF NOT EXISTS idx_files_album_kind ON files(album_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_files_local_path ON files(local_path);
             """)
+            self._db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in self._db.execute('PRAGMA table_info(albums)')}
             for name, definition in (('dest_dir', 'TEXT'), ('hidden', 'INTEGER DEFAULT 0')):
                 if name not in columns:
                     self._db.execute(f'ALTER TABLE albums ADD COLUMN {name} {definition}')
+            self._init_path_index()
 
+    def _init_path_index(self):
+        db = self._db
+        if 'local_path_key' not in {row['name'] for row in db.execute('PRAGMA table_info(files)')}:
+            db.execute('ALTER TABLE files ADD COLUMN local_path_key TEXT')
+            rows = db.execute("SELECT rowid, local_path FROM files WHERE local_path <> ''").fetchall()
+            db.executemany('UPDATE files SET local_path_key=? WHERE rowid=?',
+                           ((_absolute_path_key(path), rowid) for rowid, path in rows))
+        db.execute("CREATE INDEX IF NOT EXISTS idx_files_local_path_key ON files(local_path_key) "
+                   "WHERE local_path IS NOT NULL AND local_path <> ''")
+        # 旧版本写入 local_path 时，清掉旧键，后续查询按原始路径判定。
+        db.execute("""
+            CREATE TRIGGER IF NOT EXISTS invalidate_file_path_key AFTER UPDATE OF local_path ON files
+            WHEN NEW.local_path IS NOT OLD.local_path AND NEW.local_path_key IS OLD.local_path_key
+            BEGIN
+                UPDATE files SET local_path_key=NULL WHERE rowid=NEW.rowid;
+            END
+        """)
 
     def recover_interrupted(self):
         """Call only while holding the database JobLock."""
@@ -70,6 +120,12 @@ class Store:
                              (key, str(value)))
 
     def upsert_album(self, album):
+        self._upsert_album(album, count_diff=False)
+
+    def upsert_album_diff(self, album) -> dict:
+        return self._upsert_album(album, count_diff=True)
+
+    def _upsert_album(self, album, *, count_diff):
         metadata = [f.name for f in fields(AlbumFile)]
         names = ["album_id", *metadata, "updated_at"]
         update = ", ".join(f"{name}=excluded.{name}" for name in metadata)
@@ -79,14 +135,20 @@ class Store:
                 "ON CONFLICT(album_id) DO UPDATE SET title=excluded.title, url=excluded.url, hidden=0",
                 (album.album_id, album.title, album.url, time.time()),
             )
-            for file in album.files:
-                values = asdict(file)
-                self._db.execute(
-                    f"INSERT INTO files ({', '.join(names)}) VALUES "
-                    f"({', '.join('?' for _ in names)}) "
-                    f"ON CONFLICT(album_id, file_id) DO UPDATE SET {update}",
-                    [album.album_id, *(values[key] for key in metadata), time.time()],
-                )
+            if count_diff:
+                existing = {row[0] for row in self._db.execute(
+                    'SELECT file_id FROM files WHERE album_id=?', (album.album_id,))}
+                added = len({file.file_id for file in album.files} - existing)
+            self._db.executemany(
+                f"INSERT INTO files ({', '.join(names)}) VALUES "
+                f"({', '.join('?' for _ in names)}) "
+                f"ON CONFLICT(album_id, file_id) DO UPDATE SET {update}",
+                ([album.album_id, *(getattr(file, key) for key in metadata), time.time()]
+                 for file in album.files),
+            )
+            if count_diff:
+                total = len(album.files)
+                return {'total': total, 'added': added, 'existing': total - added}
 
     def get_album(self, album_id):
         with self._lock:
@@ -197,7 +259,7 @@ class Store:
             return self._db.execute("UPDATE work_items SET state='queued' WHERE state='running'").rowcount
 
     def list_files(self, album_id, status=None, kinds=None):
-        query = "SELECT * FROM files WHERE album_id=?"
+        query = f"SELECT {_FILE_COLUMNS} FROM files WHERE album_id=?"
         params = [album_id]
         for column, selected in (("status", status), ("kind", kinds)):
             if selected is not None:
@@ -210,6 +272,74 @@ class Store:
             return [FileRecord(**dict(row)) for row in self._db.execute(
                 query + " ORDER BY rowid", params
             ).fetchall()]
+
+    def get_file(self, album_id: str, file_id: str) -> FileRecord | None:
+        with self._lock:
+            row = self._db.execute(f'SELECT {_FILE_COLUMNS} FROM files WHERE album_id=? AND file_id=?',
+                                   (album_id, file_id)).fetchone()
+            return FileRecord(**dict(row)) if row is not None else None
+
+    def is_local_path_claimed(self, path_str: str, exclude: tuple[str, str] | None = None) -> bool:
+        where = ("local_path IS NOT NULL AND local_path <> '' "
+                 'AND EXISTS (SELECT 1 FROM albums WHERE albums.album_id=files.album_id)')
+        params = [_path_key(path_str)]
+        if exclude is not None:
+            where += ' AND NOT (album_id=? AND file_id=?)'
+            params.extend(exclude)
+        # 绝对路径通过索引定位，相对路径仍以查询时的工作目录为准。
+        with self._lock:
+            return self._db.execute(
+                f'SELECT 1 FROM files WHERE local_path_key=? AND {where} UNION ALL '
+                f'SELECT 1 FROM files WHERE local_path_key IS NULL AND path_key(local_path)=? AND {where} LIMIT 1',
+                params * 2,
+            ).fetchone() is not None
+
+    def album_counts(self, album_id: str) -> dict[str, int]:
+        with self._lock:
+            counts = dict(self._db.execute('SELECT status, COUNT(*) FROM files WHERE album_id=? GROUP BY status',
+                                           (album_id,)))
+            return {status: counts.get(status, 0) for status in STATUSES}
+
+    @staticmethod
+    def _query_scope(album_id, filter_by, search):
+        if filter_by not in _FILE_FILTERS:
+            raise ValueError('未知的文件筛选条件')
+        clause, params = 'album_id=?', [album_id]
+        if _FILE_FILTERS[filter_by]:
+            clause += ' AND ' + _FILE_FILTERS[filter_by]
+        if search:
+            clause += ' AND instr(casefold(name), ?) > 0'
+            params.append(search.casefold())
+        return clause, params
+
+    def query_files(self, album_id: str, *, filter_by: str = 'all', search: str = '',
+                    sort_by: str = '', sort_dir: int = 1, page: int = 1, page_size: int = 100) -> dict:
+        clause, params = self._query_scope(album_id, filter_by, search)
+        if (sort_by and sort_by not in _FILE_SORTS) or sort_dir not in (1, -1):
+            raise ValueError('未知的文件排序条件')
+        order = 'rowid ASC'
+        if sort_by:
+            direction = 'ASC' if sort_dir == 1 else 'DESC'
+            order = f'{_FILE_SORTS[sort_by]} {direction}, LOWER(name) ASC, rowid ASC'
+        page_size = max(1, min(page_size, 500))
+        with self._lock, self._db:
+            # 计数和取页共用一个读快照，避免其他连接写入时分页错位。
+            self._db.execute('BEGIN')
+            total = self._db.execute(f'SELECT COUNT(*) FROM files WHERE {clause}', params).fetchone()[0]
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = max(1, min(page, pages))
+            rows = self._db.execute(
+                f'SELECT {_FILE_COLUMNS} FROM files WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?',
+                [*params, page_size, (page - 1) * page_size],
+            ).fetchall()
+        return {'items': [FileRecord(**dict(row)) for row in rows], 'total_filtered': total,
+                'page': page, 'page_size': page_size, 'pages': pages}
+
+    def query_file_ids(self, album_id: str, *, filter_by: str = 'all', search: str = '') -> list[str]:
+        clause, params = self._query_scope(album_id, filter_by, search)
+        with self._lock:
+            return [row[0] for row in self._db.execute(
+                f'SELECT file_id FROM files WHERE {clause} ORDER BY rowid', params)]
 
     def update_file(self, album_id, file_id, **changes):
         self.update_files([(album_id, file_id, changes)])
@@ -224,6 +354,8 @@ class Store:
                     raise ValueError("未知的文件字段或状态")
                 if "status" in changes and changes["status"] not in STATUSES:
                     raise ValueError("未知的文件字段或状态")
+                if 'local_path' in changes:
+                    changes['local_path_key'] = _absolute_path_key(changes['local_path'])
                 changes["updated_at"] = time.time()
                 cursor = self._db.execute(
                     "UPDATE files SET " + ", ".join(f"{key}=?" for key in changes)

@@ -89,14 +89,24 @@ def _target(store, record, dest_dir):
     names = unique_names(records)
     base = names[record.file_id]
     reserved = {v.casefold() for k, v in names.items() if k != record.file_id}
-    claimed = set()
-    for album in store.list_albums(include_hidden=True):
-        for other in store.list_files(album.album_id):
-            if (other.album_id, other.file_id) != (record.album_id, record.file_id) and other.local_path:
-                claimed.add(str(Path(other.local_path).absolute()).casefold())
+    owner = (record.album_id, record.file_id)
+    claim_lookup = getattr(store, 'is_local_path_claimed', None)
+    if callable(claim_lookup):
+        def is_claimed(path):
+            return claim_lookup(str(path), exclude=owner)
+    else:
+        claimed = set()
+        for album in store.list_albums(include_hidden=True):
+            for other in store.list_files(album.album_id):
+                if (other.album_id, other.file_id) != owner and other.local_path:
+                    claimed.add(str(Path(other.local_path).absolute()).casefold())
+
+        def is_claimed(path):
+            return str(path).casefold() in claimed
+
     if record.local_path:
         previous = Path(record.local_path).absolute()
-        if previous.parent == root and str(previous).casefold() not in claimed:
+        if previous.parent == root and not is_claimed(previous):
             _reject_redirect(previous)
             if not previous.exists() or record.status == 'done':
                 return previous
@@ -104,7 +114,7 @@ def _target(store, record, dest_dir):
     number = 1
     while True:
         _reject_redirect(candidate)
-        if (not candidate.exists() and str(candidate).casefold() not in claimed
+        if (not candidate.exists() and not is_claimed(candidate)
                 and (number == 1 or candidate.name.casefold() not in reserved)):
             return candidate
         number += 1
