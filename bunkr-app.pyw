@@ -1,4 +1,4 @@
-"""Double-click entry point (pythonw); no console or independent scheduler."""
+"""双击入口（pythonw）：无控制台启动本机 Web 服务并打开默认浏览器。"""
 from bunkrdl.cli import main
 from bunkrdl.launcher import notify
 

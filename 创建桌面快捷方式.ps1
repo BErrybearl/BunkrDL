@@ -17,7 +17,7 @@ $link = $shell.CreateShortcut($linkPath)
 $link.TargetPath = $Pythonw
 $link.Arguments = '"' + $entry + '"'
 $link.WorkingDirectory = $PSScriptRoot
-$link.Description = '打开 Bunkr 下载桌面窗口'
+$link.Description = '启动 Bunkr 下载本地网页（WebUI）'
 $link.Save()
 $check = $shell.CreateShortcut($linkPath)
 if (-not (Test-Path -LiteralPath $check.TargetPath -PathType Leaf)) { throw '快捷方式自检失败：TargetPath 不存在。' }
