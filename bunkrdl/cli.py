@@ -305,8 +305,10 @@ def main(argv=None) -> int:
     sub.add_argument("album", metavar="链接")
     sub.add_argument("file_ids", nargs="+", metavar="文件id")
 
-    commands.add_parser("web", help="启动本地网页").add_argument("--port", type=int, help="端口")
-    commands.add_parser("app", help="打开桌面窗口")
+    sub = commands.add_parser("web", help="启动本地网页")
+    sub.add_argument("--port", type=int, help="端口")
+    sub.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    commands.add_parser("app", help="启动本地网页并自动打开浏览器")
     commands.add_parser("list", help="查看相册或文件").add_argument("album", nargs="?", metavar="相册")
     sub = commands.add_parser("mark-done", help="手动确认本地文件完成")
     sub.add_argument("album", metavar="相册")
@@ -343,7 +345,7 @@ def main(argv=None) -> int:
     if args.command == "web":
         from .web import serve
         try:
-            serve(config, port=args.port)
+            serve(config, port=args.port, open_browser=args.open)
             return 0
         except ValueError as exc:
             print(f"参数错误：{exc}", file=sys.stderr)
