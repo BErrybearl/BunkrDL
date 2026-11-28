@@ -31,11 +31,16 @@ class _StoreLease:
         self.closed = False
 
     def __getattr__(self, name):
+        with self.lock:
+            if self.closed:
+                raise _StoreClosed('状态库访问已结束')
+            method = getattr(self.store, name)
+
         def call(*args, **kwargs):
             with self.lock:
                 if self.closed:
                     raise _StoreClosed('状态库访问已结束')
-                return getattr(self.store, name)(*args, **kwargs)
+                return method(*args, **kwargs)
         return call
 
     def revoke(self):
@@ -549,8 +554,12 @@ class Coordinator:
             if slot is None:
                 continue
             self._own()
-            records = {r.file_id: r for r in self.store.list_files(work.album_id)}
-            record = records.get(work.file_id)
+            get_file = getattr(self.store, 'get_file', None)
+            if callable(get_file):
+                record = get_file(work.album_id, work.file_id)
+            else:
+                record = next((r for r in self.store.list_files(work.album_id)
+                               if r.file_id == work.file_id), None)
             if record is None or record.status not in ('pending', 'failed', 'exported'):
                 self.store.delete_work_items([work.work_id])
                 del self._items[work.work_id]

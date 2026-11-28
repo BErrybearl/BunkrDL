@@ -17,7 +17,7 @@ from bunkrdl.config import Config
 from bunkrdl.jobqueue import Coordinator
 from bunkrdl.models import FileRecord, JobBusy
 from bunkrdl.worktypes import (Busy, WorkItem, ItemResult, OK, FAILED, INTERRUPTED)
-from test_limiter import Clock
+from tests.test_limiter import Clock
 
 
 class FakeStore:
@@ -249,6 +249,23 @@ class CoordinatorTests(unittest.TestCase):
     def begin(self, ids=('1', '2', '3', '4'), action='download', album='a'):
         self.q.start()
         return self.q.enqueue(album, list(ids), action)
+
+    def test_dispatch_looks_up_only_the_queued_records(self):
+        self.add(tuple(str(i) for i in range(1001)))
+        self.q.start()
+        self.q.pause_all()
+        self.q.enqueue('a', ['0', '1000'], 'download')
+        del self.store.records['a', '0']
+        with (patch.object(self.store, 'get_file', create=True,
+                           side_effect=lambda *key: self.store.records.get(key)) as get_file,
+              patch.object(self.store, 'list_files', side_effect=AssertionError('unexpected album scan'))):
+            self.q.resume_all()
+            self.ops.wait_calls(1)
+            self.assertEqual(self.q.snapshot()['active'][0]['file_id'], '1000')
+            self.ops.finish_all()
+            self.idle()
+        self.assertEqual([call.args for call in get_file.call_args_list], [('a', '0'), ('a', '1000')])
+        self.assertEqual(self.store.work, {})
 
     def test_fifo_independent_lanes_and_one_held_lock(self):
         self.add(('i1', 'i2', 'i3'))

@@ -1,10 +1,12 @@
 import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bunkrdl.config import default_home
+from bunkrdl.config import (EDITABLE_CONFIG_KEYS, config_path, default_home, load_config,
+                            save_config_overrides)
 
 
 class DefaultHomeTests(unittest.TestCase):
@@ -37,6 +39,90 @@ class DefaultHomeTests(unittest.TestCase):
             (Path(tmp) / ".workhub" / "bunkrdl").mkdir(parents=True)
             (Path(tmp) / ".bunkrdl").mkdir()
             self.assertEqual(self._home(tmp), Path(tmp) / ".bunkrdl")
+
+
+class ConfigOverridesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.home = Path(tmp) / "状态 目录"
+        self.path = self.home / "config.toml"
+        self.enterContext(patch.dict(os.environ, {"BUNKRDL_HOME": str(self.home)}))
+
+    def test_config_path_and_save_all_editable_keys(self):
+        self.assertEqual(config_path(), self.path)
+        self.assertEqual(config_path("custom.toml"), Path("custom.toml"))
+        updates = {
+            "download_root": str(self.home / '下载 "引号"') + "\\",
+            "image_concurrency": 6, "video_concurrency": 3, "web_port": 65535,
+            "web_request_interval": 0.25, "web_cooldown": 15,
+            "domains": ["example.test", "镜像.example.test"],
+            "api_url": "http://api.example.test:8080/path?arg=1",
+            "sign_url": "https://[::1]/sign", "api_timeout": 9, "read_timeout": 4.5,
+        }
+        self.assertEqual(set(updates), EDITABLE_CONFIG_KEYS)
+        saved = save_config_overrides(updates)
+        self.assertEqual(saved, load_config())
+        self.assertEqual(tomllib.loads(self.path.read_text(encoding="utf-8")), updates)
+        for key, value in updates.items():
+            self.assertEqual(getattr(saved, key), value)
+
+    def test_existing_known_and_unknown_values_survive_atomic_replace(self):
+        explicit = self.home / "custom.toml"
+        explicit.parent.mkdir()
+        original = ('''web_port = 12345
+api_referer = "https://example.test/"
+"unknown.key" = { flag = true, day = 2025-02-01, clock = 07:32:00 }
+note = "中文\\u007f\\n\\t"
+[[extra]]
+when = 1979-05-27T07:32:00-04:00
+values = ["x", 1, 2.5, false]
+''').encode("utf-8")
+        explicit.write_bytes(original)
+        expected = {**tomllib.loads(original.decode("utf-8")), "image_concurrency": 4}
+        replace = os.replace
+
+        def check_replace(source, destination):
+            self.assertEqual(source.parent, destination.parent.resolve())
+            self.assertEqual(destination.read_bytes(), original)
+            self.assertEqual(tomllib.loads(source.read_text(encoding="utf-8")), expected)
+            replace(source, destination)
+
+        with patch("bunkrdl.config.os.replace", side_effect=check_replace) as atomic_replace:
+            saved = save_config_overrides({"image_concurrency": 4}, path=explicit)
+        atomic_replace.assert_called_once()
+        self.assertEqual(saved, load_config(explicit))
+        self.assertEqual((saved.image_concurrency, saved.web_port, saved.api_referer),
+                         (4, 12345, "https://example.test/"))
+        self.assertEqual(tomllib.loads(explicit.read_text(encoding="utf-8")), expected)
+        self.assertEqual(list(explicit.parent.iterdir()), [explicit])
+
+    def test_invalid_overrides_leave_existing_file_intact(self):
+        save_config_overrides({"web_port": 9876})
+        original = self.path.read_bytes()
+        invalid_updates = (
+            {"chunk_size": 32}, {"image_concurrency": 0}, {"image_concurrency": 7},
+            {"image_concurrency": 2.0}, {"video_concurrency": True}, {"video_concurrency": 4},
+            {"web_port": "123"}, {"web_port": 65536}, {"domains": "example.test"},
+            {"domains": []}, {"domains": [" "]}, {"domains": [False]}, {"download_root": " "},
+            {"download_root": 1}, {"api_url": "ftp://example.test"}, {"api_url": "http:///api"},
+            {"sign_url": "https://example.test:65536"}, {"sign_url": "https://not a host/"},
+            {"web_request_interval": 0}, {"web_cooldown": -1}, {"api_timeout": float("inf")},
+            {"read_timeout": float("nan")}, {"read_timeout": False},
+        )
+        for updates in invalid_updates:
+            with self.subTest(updates=updates):
+                with self.assertRaisesRegex(ValueError, r"[\u4e00-\u9fff]"):
+                    save_config_overrides({"web_port": 123, **updates})
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_failed_replace_keeps_original_and_cleans_up_temporary_file(self):
+        save_config_overrides({"web_port": 12345})
+        original = self.path.read_bytes()
+        with patch("bunkrdl.config.os.replace", side_effect=OSError("replace failed")):
+            with self.assertRaises(OSError):
+                save_config_overrides({"web_port": 54321})
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.home.iterdir()), [self.path])
 
 
 if __name__ == "__main__":
