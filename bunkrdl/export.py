@@ -4,7 +4,6 @@ from __future__ import annotations
 import csv
 import math
 import os
-import re
 import sqlite3
 import time
 from contextlib import closing
@@ -13,25 +12,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
-import requests
-
+from .guard import quick_delay
 from .names import unique_names
-from .messages import describe_error, error_kind
+from .messages import describe_error, error_detail, error_kind
 from .models import BunkrError, ChallengeRequired, ExportResult, RateLimited, TransientError
+from .store import file_record
 from .worktypes import FAILED, INTERRUPTED, OK, ItemResult, WorkContext
 
-_URL = re.compile(r'https?://\S+')
-
-
-def _detail(error) -> str:
-    """Short technical reason for describe_error, never carrying a signed URL."""
-    if isinstance(error, requests.Timeout):
-        text = '连接超时'
-    elif isinstance(error, requests.ConnectionError):
-        text = '连接失败'
-    else:
-        text = str(error) or '未知错误'
-    return _URL.sub('[地址已省略]', text).strip().splitlines()[0][:120]
+# Kept as a module-level alias: callers may still import export._detail.
+_detail = error_detail
 
 
 def _named_url(url, name):
@@ -52,11 +41,16 @@ def download_url(record, config, names: dict[str, str] | None = None) -> str:
     if not record.link_url:
         return ''
     if names is None:
-        uri = Path(config.state_db).expanduser().resolve().as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            rows = db.execute('SELECT file_id, name FROM files WHERE album_id=? ORDER BY rowid',
-                              (record.album_id,)).fetchall()
-        names = unique_names(SimpleNamespace(file_id=ident, name=name) for ident, name in rows)
+        # Fallback for callers without an open store. Normal callers pass names,
+        # so the hot path never opens a second SQLite connection.
+        try:
+            uri = Path(config.state_db).expanduser().resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                rows = db.execute('SELECT file_id, name FROM files WHERE album_id=? ORDER BY rowid',
+                                  (record.album_id,)).fetchall()
+            names = unique_names(SimpleNamespace(file_id=ident, name=name) for ident, name in rows)
+        except (sqlite3.Error, OSError):
+            return ''
     return _named_url(record.link_url, names[record.file_id])
 
 
@@ -64,7 +58,7 @@ def generate_link_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
     """Resolve once and publish one saved link; the coordinator owns retries."""
     if ctx.stop_event.is_set():
         return ItemResult(INTERRUPTED)
-    record = next((r for r in ctx.store.list_files(album_id) if r.file_id == file_id), None)
+    record = file_record(ctx.store, album_id, file_id)
     if record is None:
         return ItemResult(FAILED, 'not_found', '文件不存在，请重新添加相册')
     ctx.store.update_file(album_id, file_id, attempts=record.attempts + 1)
@@ -93,18 +87,6 @@ def generate_link_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
     ctx.on_event(dict(type='link', album_id=album_id, file_id=file_id, action='link',
                       name=record.name, message='链接已生成', link_expires=link.expires_at))
     return ItemResult(OK)
-
-
-def quick_delay(config, attempt, retry_after):
-    """5s, 10s, ... respecting Retry-After up to quick_backoff_max."""
-    if retry_after is not None:
-        try:
-            value = float(retry_after)
-        except (TypeError, ValueError, OverflowError):
-            value = float('nan')
-        if math.isfinite(value) and value >= 0:
-            return min(value, config.quick_backoff_max)
-    return min(config.quick_backoff_max, 5.0 * 2 ** min(attempt, 10))
 
 
 def _local_time(timestamp) -> str:
@@ -193,77 +175,86 @@ def export_links(client, store, album_id, out_dir, config, kinds=('video',),
         failure(record, message, error)
 
     def flush():
-        now = time.time()
-        valid = []
-        for record, link in pending:
-            if link.expires_at is not None and link.expires_at <= now:
-                fail(record, '签名已过期，请重新生成下载链接')
-            else:
-                valid.append((record, link))
-        pending.clear()
-        if not valid or stopped():
-            return
-        expirations = [link.expires_at for _, link in valid if link.expires_at is not None]
-        expires = min(expirations) if expirations else None
-        header = (f'# 生成时间：{_local_time(now)}\n'
-                  f'# 最早过期时间：{_local_time(expires)}\n')
-        prefix = f'part-{len(volumes) + 1:02d}-'
-
-        def links(stream, aria=False):
-            stream.write(header)
-            for record, link in valid:
-                url = link.url
-                if config.link_name_param:
-                    url = _named_url(url, names[record.file_id])
-                stream.write(url + '\n')
-                if aria:
-                    ua = next((v for k, v in link.headers.items() if k.lower() == 'user-agent'),
-                              config.user_agent)
-                    stream.write(f'  out={names[record.file_id]}\n'
-                                 f'  referer={link.referer}\n  header=User-Agent: {ua}\n')
-
-        def mapping(stream):
-            stream.write(header)
-            writer = csv.writer(stream)
-            writer.writerow(['cdn_name', 'name', 'size', 'file_id', 'expires_at'])
-            for record, link in valid:
-                writer.writerow([link.cdn_name, names[record.file_id], record.size,
-                                 record.file_id, _local_time(link.expires_at)])
-
-        def ready():
-            # fsync may be slow: recheck after ALL staging, immediately before rename.
+        while pending:
             now = time.time()
-            rejected = [(r, link) for r, link in valid
-                        if link.expires_at is not None and link.expires_at - now < 600]
-            if not rejected:
-                return True
-            for record, _ in rejected:
-                result.failed += 1
-                failure(record, '签名剩余不足 10 分钟，请重新生成下载链接')
-            valid[:] = [(r, link) for r, link in valid if (r, link) not in rejected]
-            return False
+            batch, pending[:] = list(pending), []
+            valid, expired = [], []
+            for record, link in batch:
+                if link.expires_at is not None and link.expires_at <= now:
+                    expired.append((record, link))
+                else:
+                    valid.append((record, link))
+            if expired:
+                # One transaction for the whole expired batch, not one per file.
+                store.update_files([(album_id, record.file_id,
+                                     dict(status='failed', last_error='签名已过期，请重新生成下载链接',
+                                          link_url=None, link_expires=None))
+                                    for record, _ in expired])
+                for record, _ in expired:
+                    store.remember_action(album_id, record.file_id, 'link')
+                    result.failed += 1
+                    failure(record, '签名已过期，请重新生成下载链接')
+            if not valid or stopped():
+                return
+            expirations = [link.expires_at for _, link in valid if link.expires_at is not None]
+            expires = min(expirations) if expirations else None
+            header = (f'# 生成时间：{_local_time(now)}\n'
+                      f'# 最早过期时间：{_local_time(expires)}\n')
+            prefix = f'part-{len(volumes) + 1:02d}-'
 
-        paths = _publish(destination, [
-            (prefix + 'links.txt', 'utf-8', links),
-            (prefix + 'aria2.txt', 'utf-8', lambda stream: links(stream, True)),
-            (prefix + 'rename_map.csv', 'utf-8-sig', mapping)], before_publish=ready)
-        if not paths:
-            pending.extend(valid)
-            if pending:
-                flush()
-            return
-        result.files.extend(str(path) for path in paths)
-        volumes.append((paths, expires))
-        # Publish the whole volume before any status or user callback can observe it.
-        # Published CSV and link files remain recovery evidence if this transaction fails.
-        store.update_files([(album_id, record.file_id,
-                             dict(status='exported', last_error=None, link_url=link.url,
-                                  link_expires=link.expires_at, cdn_name=link.cdn_name))
-                            for record, link in valid])
-        result.exported += len(valid)
-        for record, _ in valid:
-            emit('exported', record, message='已写出签名直链分卷', out_dir=str(destination))
-            emit('done', record, message='签名直链已生成', out_dir=str(destination))
+            def links(stream, aria=False):
+                stream.write(header)
+                for record, link in valid:
+                    url = link.url
+                    if config.link_name_param:
+                        url = _named_url(url, names[record.file_id])
+                    stream.write(url + '\n')
+                    if aria:
+                        ua = next((v for k, v in link.headers.items() if k.lower() == 'user-agent'),
+                                  config.user_agent)
+                        stream.write(f'  out={names[record.file_id]}\n'
+                                     f'  referer={link.referer}\n  header=User-Agent: {ua}\n')
+
+            def mapping(stream):
+                stream.write(header)
+                writer = csv.writer(stream)
+                writer.writerow(['cdn_name', 'name', 'size', 'file_id', 'expires_at'])
+                for record, link in valid:
+                    writer.writerow([link.cdn_name, names[record.file_id], record.size,
+                                     record.file_id, _local_time(link.expires_at)])
+
+            def ready():
+                # fsync may be slow: recheck after ALL staging, immediately before rename.
+                now = time.time()
+                rejected = [(r, link) for r, link in valid
+                            if link.expires_at is not None and link.expires_at - now < 600]
+                if not rejected:
+                    return True
+                for record, _ in rejected:
+                    result.failed += 1
+                    failure(record, '签名剩余不足 10 分钟，请重新生成下载链接')
+                valid[:] = [(r, link) for r, link in valid if (r, link) not in rejected]
+                return False
+
+            paths = _publish(destination, [
+                (prefix + 'links.txt', 'utf-8', links),
+                (prefix + 'aria2.txt', 'utf-8', lambda stream: links(stream, True)),
+                (prefix + 'rename_map.csv', 'utf-8-sig', mapping)], before_publish=ready)
+            if not paths:
+                pending.extend(valid)
+                continue
+            result.files.extend(str(path) for path in paths)
+            volumes.append((paths, expires))
+            # Publish the whole volume before any status or user callback can observe it.
+            # Published CSV and link files remain recovery evidence if this transaction fails.
+            store.update_files([(album_id, record.file_id,
+                                 dict(status='exported', last_error=None, link_url=link.url,
+                                      link_expires=link.expires_at, cdn_name=link.cdn_name))
+                                for record, link in valid])
+            result.exported += len(valid)
+            for record, _ in valid:
+                emit('exported', record, message='已写出签名直链分卷', out_dir=str(destination))
+                emit('done', record, message='签名直链已生成', out_dir=str(destination))
 
     for record in eligible:
         if stopped() or not pacer.before_file() or stopped():
@@ -295,7 +286,8 @@ def export_links(client, store, album_id, out_dir, config, kinds=('video',),
                     kind = error_kind(error)
                     message = describe_error(kind, _detail(error))
                     if attempt < config.quick_retries:
-                        delay = quick_delay(config, attempt, getattr(error, 'retry_after', None))
+                        delay = quick_delay(config, attempt,
+                                            retry_after=getattr(error, 'retry_after', None))
                         until = getattr(pacer, 'clock', time.time)() + delay
                         emit('retry', record, message=f'{message}，稍后自动重试',
                              seconds=delay, reason='backoff', until=until)

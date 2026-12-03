@@ -41,10 +41,6 @@ def default_home() -> Path:
     return new
 
 
-def _home() -> Path:
-    return default_home()
-
-
 @dataclass
 class Config:
     # Endpoints (change often; keep configurable)
@@ -87,7 +83,7 @@ class Config:
     ratelimit_pause_after: int = 4  # consecutive rate-limited files before pausing all
 
     # Paths
-    state_db: str = str(_home() / "state.db")
+    state_db: str = str(default_home() / "state.db")
     download_root: str = str(Path.home() / "Downloads" / "bunkr")
 
     # Web
@@ -96,7 +92,7 @@ class Config:
 
 
 def config_path(path=None) -> Path:
-    return Path(path) if path is not None else _home() / "config.toml"
+    return Path(path) if path is not None else default_home() / "config.toml"
 
 
 def _config_from(data):

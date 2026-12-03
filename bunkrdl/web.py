@@ -37,6 +37,15 @@ _STATUS_RANK = {status: rank for rank, status in
                 enumerate(('pending', 'downloading', 'failed', 'exported', 'done', 'skipped'))}
 _SHUTDOWN_DELAY = 0.08
 _CLOSE_GRACE = 2.0
+# 超大正文只丢弃开头这一小段再关连接，绝不把几 GB 的请求体读完。
+_DRAIN_LIMIT = 1048576
+_DRAIN_GRACE = 1.0
+# 同时处理的连接上限，防止本机端口被大量连接耗尽。
+_MAX_CONNECTIONS = 32
+_SLOT_WAIT = 20.0
+# 分页与搜索的合理上界：避免明显越界的参数打到数据库。
+_MAX_PAGE = 100000
+_MAX_SEARCH = 200
 
 # 静态前端尚未随本次安装提供时的占位页：只保证能打开，不做任何操作。
 _PAGE_FALLBACK = """<!doctype html>
@@ -58,6 +67,28 @@ def load_page() -> str:
 
 
 PAGE = load_page()
+
+# GET / 的 HTML 缓存：按文件路径与修改时间判定，避免每个请求都读盘。
+_PAGE_CACHE = {"key": None, "text": _PAGE_FALLBACK}
+
+
+def page_html() -> str:
+    """Return the main page HTML, re-reading the file only when it changed."""
+    path = STATIC_DIR / "index.html"
+    try:
+        info = path.stat()
+        key = (str(path), info.st_mtime_ns, info.st_size)
+    except OSError:
+        _PAGE_CACHE["key"] = None
+        return _PAGE_FALLBACK
+    if _PAGE_CACHE["key"] != key:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            _PAGE_CACHE["key"] = None
+            return _PAGE_FALLBACK
+        _PAGE_CACHE["key"], _PAGE_CACHE["text"] = key, text
+    return _PAGE_CACHE["text"]
 
 
 class _CoolingDown(Exception):
@@ -82,6 +113,9 @@ def _album_target(value, config):
         return ident, value
     if parts.scheme:
         raise ValueError("链接须使用 http 或 https")
+    if parts.netloc:
+        # 形如 //evil.example/a/x 的协议相对链接会静默改写主机，直接拒绝。
+        raise ValueError("请输入完整的 http 或 https 相册链接")
     domain = config.domains[0].rstrip("/")
     if not domain.startswith(("http://", "https://")):
         domain = "https://" + domain
@@ -194,10 +228,12 @@ def _album_query(params):
     search = single("q", "")
     sort_by = single("sort", "")
     sort_dir = single("dir", "1")
-    if not re.fullmatch(r"[1-9][0-9]*", page):
-        raise ValueError("page 须为正整数")
+    if not re.fullmatch(r"[1-9][0-9]*", page) or int(page) > _MAX_PAGE:
+        raise ValueError(f"page 须为 1 至 {_MAX_PAGE} 的整数")
     if not re.fullmatch(r"[1-9][0-9]*", page_size) or int(page_size) > 500:
         raise ValueError("page_size 须为 1 至 500 的整数")
+    if len(search) > _MAX_SEARCH:
+        raise ValueError(f"q 最多 {_MAX_SEARCH} 个字符")
     if filter_by not in _ALBUM_FILTERS:
         raise ValueError("filter 须为 all、image、video、unfinished、failed、exported、done 或 skipped")
     if sort_by not in _ALBUM_SORTS:
@@ -276,8 +312,36 @@ def make_server(config, store=None, host=None, port=None):
         return coordinator.mutate(lambda: persist(album))
 
     def queued_ids(ident):
+        """排队中的文件 id：优先按相册查询，接口缺失时退回整表扫描。"""
+        getter = getattr(store, "queued_file_ids", None)
+        if callable(getter):
+            try:
+                return set(getter(ident))
+            except Exception:
+                pass
         return {item.file_id for item in store.list_work_items()
                 if item.album_id == ident and item.state == "queued"}
+
+    def album_header(ident):
+        """相册标题与链接：优先走轻量接口，避免为翻页整册加载文件。"""
+        getter = getattr(store, "get_album_meta", None)
+        meta = None
+        if callable(getter):
+            try:
+                meta = getter(ident)
+            except Exception:
+                meta = None
+        if meta is not None:
+            if isinstance(meta, dict):
+                title, url = meta.get("title"), meta.get("url")
+            else:
+                title, url = getattr(meta, "title", None), getattr(meta, "url", None)
+            if isinstance(title, str) and isinstance(url, str):
+                return title, url
+        album = store.get_album(ident)
+        if album is None:
+            return None
+        return album.title, album.url
 
     def busy_ids(ident):
         """Files the user cannot change in place: queued or being processed."""
@@ -297,6 +361,8 @@ def make_server(config, store=None, host=None, port=None):
             raise ValueError("filter 须为 all、image、video、unfinished、failed、exported、done 或 skipped")
         if not isinstance(search, str):
             raise ValueError("q 须为字符串")
+        if len(search) > _MAX_SEARCH:
+            raise ValueError(f"q 最多 {_MAX_SEARCH} 个字符")
         if hasattr(store, "query_file_ids"):
             return store.query_file_ids(ident, filter_by=filter_by, search=search)
         return _fallback_ids(store.list_files(ident), filter_by, search)
@@ -403,14 +469,29 @@ def make_server(config, store=None, host=None, port=None):
             return ids
 
         def setup(self):
+            self._counted = False
             super().setup()
+            if not server.acquire_slot():
+                # 并发名额排队超时：直接断开，不占着处理线程。
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            self._counted = True
             server.connections.add(self.connection)
+            server.enter()
 
         def finish(self):
             try:
                 super().finish()
             finally:
-                server.connections.discard(self.connection)
+                if self._counted:
+                    self._counted = False
+                    server.connections.discard(self.connection)
+                    server.slots.release()
+                    server.leave()
 
         def do_GET(self):
             if not self.safe_host():
@@ -419,7 +500,7 @@ def make_server(config, store=None, host=None, port=None):
                 parts = urlsplit(self.path)
                 path = unquote(parts.path)
                 if path in ("/", "/index.html"):
-                    self.send_data(200, load_page(), "text/html; charset=utf-8")
+                    self.send_data(200, page_html(), "text/html; charset=utf-8")
                 elif path.startswith("/static/"):
                     self.send_static(path)
                 elif path == "/api/state":
@@ -469,10 +550,11 @@ def make_server(config, store=None, host=None, port=None):
                                  "next": batch["next"], "albums": albums})
 
         def album_detail(self, ident, params):
-            album = store.get_album(ident)
-            if album is None:
+            header = album_header(ident)
+            if header is None:
                 self.send_data(404, {"error": "相册不存在"})
                 return
+            title, url = header
             query = _album_query(params)
             if hasattr(store, "query_files") and hasattr(store, "album_counts"):
                 result = store.query_files(ident, filter_by=query["filter_by"], search=query["search"],
@@ -506,13 +588,42 @@ def make_server(config, store=None, host=None, port=None):
                             progress=active.get(record.file_id))
                 item.pop("link_url", None)
                 files.append(item)
-            self.send_data(200, {"album_id": ident, "title": album.title, "url": album.url,
+            self.send_data(200, {"album_id": ident, "title": title, "url": url,
                                  "files": files, "counts": counts, "total": total,
                                  "total_filtered": result["total_filtered"],
                                  "page": result["page"], "page_size": result["page_size"],
                                  "pages": result["pages"],
                                  "percent": round(counts.get("done", 0) * 100 / total) if total else 0,
                                  "folder": store.get_meta(f"web:{ident}:folder") or ""})
+
+        def drain_body(self, length):
+            """Discard only a small leading slice, bounded in time and bytes."""
+            deadline = time.monotonic() + _DRAIN_GRACE
+            remaining = min(length, _DRAIN_LIMIT)
+            while remaining > 0:
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    return
+                try:
+                    self.connection.settimeout(budget)
+                    chunk = self.rfile.read(min(remaining, 65536))
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+
+        def read_body(self, length):
+            """Read the whole (size-checked) request body into memory."""
+            chunks, remaining = [], length
+            while remaining:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    self.close_connection = True
+                    raise ValueError("请求正文长度无效")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return chunks
 
         def do_POST(self):
             try:
@@ -522,16 +633,14 @@ def make_server(config, store=None, host=None, port=None):
                     self.close_connection = True
                     raise ValueError("请求正文长度无效")
                 length = int(lengths[0])
-                # Drain before rejecting Host, media type or size; never retain large bodies.
-                chunks, remaining = [], length
-                while remaining:
-                    chunk = self.rfile.read(min(remaining, 65536))
-                    if not chunk:
-                        self.close_connection = True
-                        raise ValueError("请求正文长度无效")
-                    if length <= _BODY_LIMIT:
-                        chunks.append(chunk)
-                    remaining -= len(chunk)
+                if length > _BODY_LIMIT:
+                    # 先回 413 并声明关闭，再限时限量丢弃开头，不等整个正文。
+                    self.close_connection = True
+                    self.send_data(413, {"error": "请求正文过大"})
+                    self.drain_body(length)
+                    return
+                # Drain before rejecting Host or media type; never retain large bodies.
+                chunks = self.read_body(length)
                 if not self.safe_host():
                     return
                 if self.headers.get("Transfer-Encoding"):
@@ -647,12 +756,16 @@ def make_server(config, store=None, host=None, port=None):
             self.send_data(200, coordinator.mutate(persist))
 
         def save_settings_route(self, body):
-            updated = save_config_overrides(body, config_path())
+            # 前端提 {settings: {...}}，旧调用方直接提扁平 dict，两种都接受。
+            payload = body.get("settings", body)
+            if not isinstance(payload, dict):
+                raise ValueError("settings 须为对象")
+            updated = save_config_overrides(payload, config_path())
             for key in EDITABLE_CONFIG_KEYS:
                 setattr(config, key, getattr(updated, key))
             # 并发数改动立即作用到运行中的调度器。
             for key, lane in (("image_concurrency", "image"), ("video_concurrency", "video")):
-                if key in body:
+                if key in payload:
                     coordinator.set_concurrency(lane, getattr(config, key))
             self.send_data(200, {"settings": settings_payload(), "message": "已保存设置"})
 
@@ -835,7 +948,36 @@ def make_server(config, store=None, host=None, port=None):
             self._closed = False
             # 活动连接的登记表，关闭服务时用来主动断开空闲长连接。
             self.connections = set()
+            # 在途请求计数与等待条件：关闭时先等在途请求归零，再关调度器和库。
+            self._idle = threading.Condition()
+            self._inflight = 0
+            # 处理并发上限，防止大量连接把处理线程和内存吃满。
+            self.slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
             super().__init__(*args, **kwargs)
+
+        def acquire_slot(self):
+            return self.slots.acquire(timeout=_SLOT_WAIT)
+
+        def enter(self):
+            with self._idle:
+                self._inflight += 1
+
+        def leave(self):
+            with self._idle:
+                self._inflight -= 1
+                if self._inflight <= 0:
+                    self._idle.notify_all()
+
+        def wait_inflight(self, timeout):
+            """Wait (bounded) until no request handler is still running."""
+            deadline = time.monotonic() + timeout
+            with self._idle:
+                while self._inflight > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._idle.wait(remaining)
+                return True
 
         def handle_error(self, request, client_address):
             # 关闭服务时会主动断开长连接，这类读取错误不必打扰用户。
@@ -846,13 +988,15 @@ def make_server(config, store=None, host=None, port=None):
                 if self._closed:
                     return
                 self._closed = True
-                # 先关监听套接字，再给正在处理的请求一个限时收尾窗口；
-                # 空闲长连接交给 daemon 线程自行超时退出，不无限等待。
+                # 先关监听套接字，再断开空闲长连接，最后限时等在途请求收尾；
+                # daemon 处理线程不会被无限等待。
                 socketserver.TCPServer.server_close(self)
-                threads = self._threads if isinstance(self._threads, list) else []
-                deadline = time.monotonic() + _CLOSE_GRACE
-                for thread in list(threads):
-                    thread.join(max(0.0, deadline - time.monotonic()))
+                for connection in list(self.connections):
+                    try:
+                        connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                self.wait_inflight(_CLOSE_GRACE)
                 coordinator.close()
                 if owned:
                     store.close()

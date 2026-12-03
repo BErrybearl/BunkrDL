@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .names import _numbered, unique_names
 from .models import ReconcileResult
+from .store import _path_key
 
 
 _TEMP_SUFFIXES = ('.xltd', '.td', '.part', '.aria2', '.crdownload', '.tmp')
@@ -127,14 +128,19 @@ def reconcile(store, album_id, folder, requeue=True, *, dry_run=False, checks=No
     entries = {p.name.casefold(): p for p in root.iterdir() if p.is_file() and not p.is_symlink()}
     occupied = {p.name.casefold() for p in root.iterdir()}
     reserved = {name.casefold() for name in names.values()}
-    def path_key(path):
-        return str(Path(path).resolve()).casefold()
+    owners = getattr(store, 'local_path_owners', None)
+    if callable(owners):
+        # One indexed query for every album instead of an album-by-album scan.
+        claimed = {key: set(value) for key, value in owners().items()}
+    else:
+        claimed = {}
+        for album in store.list_albums(include_hidden=True):
+            for record in store.list_files(album.album_id):
+                if record.local_path:
+                    claimed.setdefault(_path_key(record.local_path), set()).add(
+                        (record.album_id, record.file_id))
 
-    claimed = {}
-    for album in store.list_albums(include_hidden=True):
-        for record in store.list_files(album.album_id):
-            if record.local_path:
-                claimed.setdefault(path_key(record.local_path), set()).add((record.album_id, record.file_id))
+    path_key = _path_key
 
     def available(path, record):
         return not (claimed.get(path_key(path), set()) - {(record.album_id, record.file_id)})

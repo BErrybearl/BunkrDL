@@ -10,7 +10,8 @@ from typing import Optional
 
 import requests
 
-from .models import ChallengeRequired, Maintenance, NotFound, RateLimited, TransientError
+from .models import (BunkrError, ChallengeRequired, Maintenance, NotFound, RateLimited,
+                     TransientError)
 from .requestlog import STAGES
 
 try:  # requests always ships urllib3; a moved import must not break the wording.
@@ -138,6 +139,26 @@ def _short(detail: Optional[str]) -> str:
         return ""
     text = _URL.sub("[地址已省略]", text).splitlines()[0]
     return text[:120]
+
+
+def error_detail(error) -> str:
+    """Short technical reason used by downloader and export, never a signed URL."""
+    if isinstance(error, requests.Timeout):
+        text = "连接超时"
+    elif isinstance(error, RateLimited):
+        text = str(error) or "请求受限"
+    elif isinstance(error, BunkrError):
+        text = str(error)
+    elif body_read_broken(error):
+        # Headers arrived and the body then stopped; do not report a disk error.
+        text = "下载中断"
+    elif isinstance(error, requests.ConnectionError):
+        text = "连接失败"
+    elif isinstance(error, OSError):
+        text = "文件写入失败"
+    else:
+        text = str(error)
+    return _short(text or "未知错误")
 
 
 # A host label from requestlog.host_of; anything else is dropped.
