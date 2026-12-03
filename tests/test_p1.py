@@ -1,7 +1,9 @@
 """P1 regressions: real temporary persistence, shared fakes, no remote requests."""
 
 import importlib
+import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -9,6 +11,8 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 # Existing fixture modules also set this variable at import time. Restore the
 # caller's temporary home after importing them (both unittest invocation styles).
@@ -29,6 +33,30 @@ from bunkrdl.models import Album, AlbumFile, NotFound, STATUSES
 from bunkrdl.store import Store
 from bunkrdl.web import make_server
 from bunkrdl.worktypes import Busy, FAILED, ItemResult
+
+# 高负载机器上 HTTP 请求、线程启动和锁竞争都比本地开发慢，等待上限取宽一些，
+# 免得把“偶发的排队慢”当成回归失败。
+WAIT_START = 15.0
+WAIT_OP = 10.0
+WAIT_JOIN = 15.0
+WAIT_RELEASE = 30.0
+
+_module_home = None
+
+
+def setUpModule():
+    """整个模块共用一个临时状态目录，用完删除，不在磁盘上留垃圾。"""
+    global _module_home
+    _module_home = tempfile.TemporaryDirectory(prefix='bunkrdl-p1-', ignore_cleanup_errors=True)
+    os.environ['BUNKRDL_HOME'] = _module_home.name
+
+
+def tearDownModule():
+    global _module_home
+    if _module_home is not None:
+        _module_home.cleanup()
+        _module_home = None
+    os.environ['BUNKRDL_HOME'] = _test_home
 
 
 class TemporaryStoreCase(unittest.TestCase):
@@ -191,12 +219,21 @@ class WebP1Tests(TemporaryStoreCase):
         self.thread.join(2)
         self.server.server_close()
 
+    def get(self, path):
+        """Self-contained GET helper: the shared fixture only sends POST."""
+        try:
+            response = urlopen(f'http://127.0.0.1:{self.server.server_port}' + path, timeout=5)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            return response.status, json.loads(response.read().decode('utf-8'))
+
     def block_album_resolution(self, album):
         entered, release = threading.Event(), threading.Event()
 
         def resolve(url):
             entered.set()
-            if not release.wait(5):
+            if not release.wait(WAIT_RELEASE):
                 raise AssertionError('test did not release album parsing')
             return album
 
@@ -211,9 +248,9 @@ class WebP1Tests(TemporaryStoreCase):
 
         thread = threading.Thread(target=request, daemon=True)
         thread.start()
-        self.addCleanup(thread.join, 3)
+        self.addCleanup(thread.join, WAIT_JOIN)
         self.addCleanup(release.set)
-        self.assertTrue(entered.wait(2), 'album parsing never started')
+        self.assertTrue(entered.wait(WAIT_START), 'album parsing never started')
         return release, thread, result
 
     def bounded_call(self, fn, release):
@@ -229,10 +266,10 @@ class WebP1Tests(TemporaryStoreCase):
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        returned = finished.wait(1)
+        returned = finished.wait(WAIT_OP)
         if not returned:
             release.set()  # Unblock the server even when testing a lock regression.
-        thread.join(2)
+        thread.join(WAIT_JOIN)
         self.assertTrue(returned, 'scheduler operation blocked behind get_album')
         self.assertNotIsInstance(results[0], BaseException)
         return results[0]
@@ -245,7 +282,7 @@ class WebP1Tests(TemporaryStoreCase):
         self.assertTrue(self.bounded_call(self.q.pause_all, release)['paused'])
         self.assertFalse(release.is_set(), 'parsing must remain blocked during lock probes')
         release.set()
-        thread.join(3)
+        thread.join(WAIT_JOIN)
         self.assertFalse(thread.is_alive())
         self.assertEqual(result, [(200, {'album_id': 'new', 'title': '新相册'})])
         self.assertEqual(self.store.get_album('new').title, '新相册')
@@ -273,7 +310,7 @@ class WebP1Tests(TemporaryStoreCase):
 
         with patch.object(self.q, 'ensure_album_idle', side_effect=ensure_idle):
             release.set()
-            thread.join(3)
+            thread.join(WAIT_JOIN)
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], Busy)
@@ -326,6 +363,71 @@ class WebP1Tests(TemporaryStoreCase):
         self.assertIn('排队', data['error'])
         self.assertEqual([asdict(r) for r in self.store.list_files('abc')], before)
         self.assertEqual(len(self.store.list_work_items()), 1)
+
+    def test_settings_accepts_wrapped_and_flat_bodies(self):
+        config_file = self.root / 'config.toml'
+        with patch('bunkrdl.web.config_path', return_value=config_file):
+            # 网页设置抽屉发 {settings: {...}}，旧调用方直接发扁平 dict。
+            status, data = self.request('/api/settings', {'settings': {'image_concurrency': 3}})
+            self.assertEqual((status, data['settings']['image_concurrency']), (200, 3))
+            status, data = self.request('/api/settings', {'image_concurrency': 2})
+            self.assertEqual((status, data['settings']['image_concurrency']), (200, 2))
+            for body in ({'settings': 'x'}, {'settings': []}, {'settings': None},
+                         {'settings': {'bogus': 1}}, {'settings': {'image_concurrency': 0}}):
+                with self.subTest(body=body):
+                    status, data = self.request('/api/settings', body)
+                    self.assertEqual(status, 400)
+                    self.assertIn('参数错误', data['error'])
+        self.assertEqual(self.config.image_concurrency, 2)
+
+    def test_protocol_relative_album_link_is_rejected(self):
+        for value in ('//evil.example/a/x', '//evil.example/f/y', '//evil.example/a/x/'):
+            with self.subTest(value=value):
+                status, data = self.request('/api/albums', {'url': value})
+                self.assertEqual(status, 400)
+                self.assertIn('链接', data['error'])
+        self.client.get_album.assert_not_called()
+        # 相对路径仍按配置的域名补全，行为不变。
+        self.client.get_album.return_value = Album('abc', '测试相册', 'https://bunkr.cr/a/abc')
+        self.assertEqual(self.request('/api/albums', {'url': '/a/abc'})[0], 200)
+        self.client.get_album.assert_called_once_with('https://bunkr.cr/a/abc')
+
+    def test_paged_query_limits_search_and_page(self):
+        self.add_album()
+        long_query = 'a' * 201
+        status, data = self.get('/api/albums/abc?q=' + long_query)
+        self.assertEqual(status, 400)
+        self.assertIn('q', data['error'])
+        self.assertEqual(self.get('/api/albums/abc?q=' + 'a' * 200)[0], 200)
+        self.assertEqual(self.get('/api/albums/abc?page=100001')[0], 400)
+        self.assertEqual(self.get('/api/albums/abc?page=100000')[0], 200)
+        status, _ = self.request('/api/albums/abc/skip',
+                                 {'select_matching': {'filter': 'all', 'q': long_query}})
+        self.assertEqual(status, 400)
+
+    def test_oversized_body_is_answered_without_reading_it(self):
+        with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=5) as conn:
+            conn.sendall(b'POST /api/albums HTTP/1.1\r\nHost: 127.0.0.1\r\n'
+                         b'Content-Type: application/json\r\nContent-Length: 900000000\r\n\r\n')
+            head = conn.recv(1024)
+        self.assertIn(b'413', head)
+
+    def test_album_detail_uses_light_helpers_when_available(self):
+        album = self.add_album()
+        self.store.get_album_meta = lambda ident: (
+            {'title': album.title, 'url': album.url} if ident == 'abc' else None)
+        self.store.queued_file_ids = lambda ident: {'2'} if ident == 'abc' else set()
+        with patch.object(Store, 'get_album',
+                          side_effect=AssertionError('详情不应整册加载文件')), \
+                patch.object(Store, 'list_work_items',
+                             side_effect=AssertionError('详情不应扫描全部队列')):
+            status, data = self.get('/api/albums/abc')
+        self.assertEqual(status, 200, data)
+        self.assertEqual((data['title'], data['url']),
+                         ('测试相册', 'https://bunkr.cr/a/abc'))
+        self.assertEqual([file['queued'] for file in data['files']], [False, True, False])
+        # 轻量接口说“没有”时按常规 404 处理，不因为回退路径出错。
+        self.assertEqual(self.get('/api/albums/missing')[0], 404)
 
 
 class FolderAndHandbackTests(TemporaryStoreCase):

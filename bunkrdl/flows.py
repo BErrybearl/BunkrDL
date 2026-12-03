@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .models import ExportResult, QueueResult, ReconcileResult
 from .names import safe_name
+from .store import file_record
 from .worktypes import WorkContext, ItemResult, OK, FAILED, INTERRUPTED
 
 PRESETS = ("images", "videos", "unfinished", "failed")
@@ -268,7 +269,7 @@ def download_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
     from .messages import describe_error, error_context, error_kind
     from .models import BunkrError, ChallengeRequired
 
-    record = next((r for r in ctx.store.list_files(album_id) if r.file_id == file_id), None)
+    record = file_record(ctx.store, album_id, file_id)
     if record is None:
         return ItemResult(FAILED, error_kind='not_found', message=describe_error('not_found'))
     if _stopped(ctx.stop_event):
@@ -277,7 +278,7 @@ def download_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
     retried = False
     while True:
         # Refresh after a failure so attempts/status from the last try are seen.
-        record = next((r for r in ctx.store.list_files(album_id) if r.file_id == file_id), None)
+        record = file_record(ctx.store, album_id, file_id)
         if record is None:
             return ItemResult(FAILED, error_kind='not_found', message=describe_error('not_found'))
         try:

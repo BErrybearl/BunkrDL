@@ -37,10 +37,12 @@ class _StoreLease:
             method = getattr(self.store, name)
 
         def call(*args, **kwargs):
+            # Only the closed check is serialized; a slow SQLite call must not
+            # keep the owner (or another worker) waiting behind the lease lock.
             with self.lock:
                 if self.closed:
                     raise _StoreClosed('状态库访问已结束')
-                return method(*args, **kwargs)
+            return method(*args, **kwargs)
         return call
 
     def revoke(self):
@@ -158,6 +160,16 @@ class Coordinator:
         with self._wake:
             self._lease.revoke()
             self._release()
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            # Per-slot BunkrClient sessions are owned by the coordinator.
+            close = getattr(getattr(client, 'session', None), 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def mutate(self, fn, file_keys=()):
         with self._wake:
@@ -518,6 +530,7 @@ class Coordinator:
         try:
             with self._wake:
                 while True:
+                    retry = False
                     if self._closed and not self._active:
                         return
                     if not self._closed:
@@ -526,16 +539,39 @@ class Coordinator:
                             if not self._paused:
                                 self._dispatch()
                         except JobBusy:
-                            pass
+                            # Another process owns the database lock: retry soon.
+                            retry = True
                         except Exception as error:
                             if getattr(error, 'winerror', None) == 1909:
                                 self._closed = True
                             self._pause('failures', messages.describe_error('other', str(error)))
                     self._release()
-                    self._wake.wait(0.05)
+                    self._wake.wait(1.0 if retry else self._next_wait())
         finally:
             with self._lock:
                 self._release()
+
+    def _next_wait(self):
+        """Sleep until a lane slot or the shared cooldown can change.
+
+        None (wait for notify_all) is used whenever a worker settling or a user
+        action is the only thing that can make progress; a 1 s poll is kept for
+        an empty queue or an initialization blocked by another process.
+        """
+        if self._paused:
+            return None
+        now = self.clock()
+        deadlines = []
+        remaining = self._gate.remaining()
+        if remaining > 0:
+            deadlines.append(now + remaining)
+        for lane in self._lanes.values():
+            deadlines.extend(ready for ready in lane.ready_at if ready > now)
+        if deadlines:
+            return max(0.0, min(deadlines) - now)
+        if not self._items or not self._initialized:
+            return 1.0
+        return None
 
     def _dispatch(self):
         gate = self._gate
@@ -635,8 +671,21 @@ class Coordinator:
             return
         if result.outcome == FAILED:
             # Also cover client construction and unexpected operation errors.
-            self.store.update_file(work.album_id, work.file_id, status='failed',
-                                   last_error=result.message or messages.describe_error(result.error_kind))
+            try:
+                self.store.update_file(work.album_id, work.file_id, status='failed',
+                                       last_error=result.message or messages.describe_error(result.error_kind))
+            except KeyError:
+                # The record was purged while this file was running. Drop the
+                # work item and report it, but never pause the whole queue.
+                self.store.delete_work_items([work.work_id])
+                self._items.pop(work.work_id, None)
+                kind = result.error_kind or 'not_found'
+                message = result.message or messages.describe_error(kind)
+                self._failures.append(dict(album_id=work.album_id, file_id=work.file_id,
+                                           name=active['public']['name'], action=work.action,
+                                           error_kind=kind, message=message, time=self.clock()))
+                self._emit('failed', work, error_kind=kind, message=message)
+                return
         self.store.delete_work_items([work.work_id])
         self._items.pop(work.work_id, None)
         cancelled = active['cancelled']

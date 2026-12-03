@@ -1,6 +1,8 @@
 """Explicit user confirmation of local files; caller must hold JobLock."""
 from pathlib import Path
 
+from .store import _path_key
+
 
 def mark_done(store, album_id, file_ids, paths=None):
     if not isinstance(file_ids, list) or not file_ids or not all(isinstance(i, str) for i in file_ids):
@@ -11,11 +13,16 @@ def mark_done(store, album_id, file_ids, paths=None):
     records = {r.file_id: r for r in store.list_files(album_id)}
     if set(file_ids) - records.keys():
         raise ValueError('包含不属于此相册的文件')
-    owners = {}
-    for album in store.list_albums(include_hidden=True):
-        for r in store.list_files(album.album_id):
-            if r.local_path:
-                owners.setdefault(str(Path(r.local_path).resolve()).casefold(), set()).add((r.album_id, r.file_id))
+    owners = getattr(store, 'local_path_owners', None)
+    if callable(owners):
+        owners = owners()
+    else:
+        owners = {}
+        for album in store.list_albums(include_hidden=True):
+            for r in store.list_files(album.album_id):
+                if r.local_path:
+                    owners.setdefault(_path_key(r.local_path), set()).add(
+                        (r.album_id, r.file_id))
     updates = []
     used = set()
     for ident in dict.fromkeys(file_ids):
@@ -23,7 +30,7 @@ def mark_done(store, album_id, file_ids, paths=None):
         if not value:
             raise ValueError('文件没有 local_path，请指定路径')
         path = Path(value).expanduser().absolute()
-        key = str(path.resolve()).casefold()
+        key = _path_key(path)
         if path.is_symlink() or not path.is_file():
             raise ValueError('文件不存在或不是普通文件：' + str(path))
         if path.stat().st_size == 0:

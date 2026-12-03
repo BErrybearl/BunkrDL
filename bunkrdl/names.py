@@ -1,9 +1,27 @@
 """Shared Windows-safe filenames and deterministic collision handling."""
 import re
+import unicodedata
 from pathlib import Path
+
+# Bidi overrides and isolates: invisible in Explorer but reorder the visible name.
+_BIDI_CONTROLS = dict.fromkeys(map(ord, '\u061c\u200e\u200f\u202a\u202b\u202c\u202d'
+                                        '\u202e\u2066\u2067\u2068\u2069'), None)
+# A lone surrogate cannot be encoded to UTF-8; Windows paths reject it outright.
+_SURROGATES = re.compile('[\ud800-\udfff]')
+
+
+def _clean(name):
+    """Normalize once: NFC, no bidi controls, no lone surrogates."""
+    if not isinstance(name, str):
+        name = str(name)
+    if not name.isascii():
+        name = unicodedata.normalize('NFC', name)
+        name = _SURROGATES.sub('', name).translate(_BIDI_CONTROLS)
+    return name
 
 
 def safe_name(name):
+    name = _clean(name)
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '', name).rstrip('. ')
     # Windows device names remain reserved even with an extension.
     if re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', name, re.I):
@@ -16,6 +34,10 @@ _NAME_UNITS, _NAME_BYTES = 180 - 40, 240 - 40
 
 
 def _truncate(text, units, octets):
+    if units <= 0 or octets <= 0:
+        return ''
+    if text.isascii() and len(text) <= units and len(text) <= octets:
+        return text
     result = []
     for char in text:
         u, b = len(char.encode('utf-16-le')) // 2, len(char.encode('utf-8'))
@@ -42,22 +64,37 @@ def _numbered(name: str, number: int) -> str:
 
 
 def unique_names(records) -> dict[str, str]:
-    """Map file IDs to distinct names in record order, case-insensitively."""
+    """Map file IDs to distinct names in record order, case-insensitively.
+
+    ``next_no`` remembers, per base name, the next suffix worth trying.  Without
+    it every repeat rescans ``2, 3, ...`` from the start, which is quadratic for
+    large albums of identically named files.
+    """
     records = list(records)
-    reserved = {safe_name(record.name).casefold() for record in records}
-    used = set()
-    names = {}
+    bases, cache = [], {}
     for record in records:
-        base = safe_name(record.name)
+        raw = record.name
+        base = cache.get(raw)
+        if base is None:
+            base = cache[raw] = safe_name(raw)
+        bases.append(base)
+    reserved = {base.casefold() for base in bases}
+    used = set()
+    next_no = {}
+    names = {}
+    for record, base in zip(records, bases):
+        key = base.casefold()
         name = base
-        if name.casefold() in used:
-            number = 2
-            name = _numbered(base, number)
-            while name.casefold() in used or name.casefold() in reserved:
+        if key in used:
+            number = next_no.get(key, 2)
+            while True:
+                candidate = _numbered(base, number)
                 number += 1
-                name = _numbered(base, number)
+                folded = candidate.casefold()
+                if folded not in used and folded not in reserved:
+                    break
+            next_no[key] = number
+            name = candidate
         names[record.file_id] = name
         used.add(name.casefold())
     return names
-
-

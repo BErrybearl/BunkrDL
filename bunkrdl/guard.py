@@ -8,6 +8,27 @@ from pathlib import Path
 from .models import JobBusy
 
 
+def quick_delay(config, attempt, error=None, retry_after=None):
+    """5s, 10s, ... respecting Retry-After up to quick_backoff_max.
+
+    The third argument is either an exception carrying ``retry_after`` (the
+    downloader's old call) or that number itself (the exporter's old call).
+    """
+    if retry_after is None and error is not None:
+        if isinstance(error, (int, float)) and not isinstance(error, bool):
+            retry_after = error
+        else:
+            retry_after = getattr(error, 'retry_after', None)
+    if retry_after is not None:
+        try:
+            value = float(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            value = float('nan')
+        if math.isfinite(value) and value >= 0:
+            return min(value, config.quick_backoff_max)
+    return min(config.quick_backoff_max, 5.0 * 2 ** min(attempt, 10))
+
+
 class JobLock:
     def __init__(self, db_path):
         self.path = Path(str(Path(db_path).expanduser().resolve()) + '.lock')
@@ -51,14 +72,18 @@ class JobLock:
 
 
 class Pacer:
+    _DEADLINE_KEYS = ('cooldown_until', 'next_allowed_at', 'backoff_until')
+    # A long cooldown steps in 0.25 s slices; persisting every slice would write
+    # thousands of rows, so the recorded clock is saved at most every 5 s.
+    PERSIST_INTERVAL = 5.0
+
     def __init__(self, store, config, *, sleep=time.sleep, clock=time.time, rng=random,
                  stop_event=None, on_event=None):
         self.store, self.config = store, config
         self.sleep, self.clock, self.rng = sleep, clock, rng
         self.stop_event, self.on_event = stop_event, on_event
 
-    def _get(self, key):
-        raw = self.store.get_meta(key)
+    def _parse(self, raw, key):
         if raw is None:
             return 0.0
         try:
@@ -71,8 +96,19 @@ class Pacer:
             self.on_event({'type': 'invalid_time', 'message': '忽略非法持久值：' + key})
         return 0.0
 
+    def _get(self, key):
+        return self._parse(self.store.get_meta(key), key)
+
     def _set(self, key, value):
         self.store.set_meta(key, str(value))
+
+    def _set_many(self, values):
+        save = getattr(self.store, 'set_meta_many', None)
+        if callable(save):
+            save({key: str(value) for key, value in values.items()})
+        else:
+            for key, value in values.items():
+                self._set(key, value)
 
     def _stopped(self):
         return self.stop_event is not None and self.stop_event.is_set()
@@ -93,24 +129,31 @@ class Pacer:
             if self.on_event:
                 self.on_event({'type': 'invalid_time', 'message': '忽略非法等待时间'})
             remaining = 0.0
+        last_persist = self.clock()
         while remaining > 0 and not self._stopped():
             step = min(0.25, remaining)
             self.sleep(step)
             remaining -= step
-            self._deadlines()
+            now = self.clock()
+            if now - last_persist >= self.PERSIST_INTERVAL:
+                self._deadlines()
+                last_persist = now
         return not self._stopped()
 
     def _deadlines(self):
         now = self.clock()
-        last = self._get('pacer_recorded_at') if self.store.get_meta('pacer_recorded_at') is not None else self._get('last_file_done_at')
-        deadlines = [self._get(key) for key in ('cooldown_until', 'next_allowed_at', 'backoff_until')]
+        recorded = self.store.get_meta('pacer_recorded_at')
+        last = (self._parse(recorded, 'pacer_recorded_at') if recorded is not None
+                else self._get('last_file_done_at'))
+        deadlines = [self._get(key) for key in self._DEADLINE_KEYS]
+        updates = {'pacer_recorded_at': now}
         if now < last:
-            deadlines = [now + max(0, deadline - last) if deadline else 0 for deadline in deadlines]
-            for key, deadline in zip(('cooldown_until', 'next_allowed_at', 'backoff_until'), deadlines):
-                self._set(key, deadline)
+            deadlines = [now + max(0, deadline - last) if deadline else 0
+                         for deadline in deadlines]
+            updates.update(zip(self._DEADLINE_KEYS, deadlines))
             if self.on_event:
                 self.on_event({'type': 'clock_rollback', 'message': '时钟回拨，已按剩余等待时间恢复'})
-        self._set('pacer_recorded_at', now)
+        self._set_many(updates)
         self._wait_deadlines = deadlines
         return max(deadlines) - now
 

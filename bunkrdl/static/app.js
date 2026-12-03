@@ -63,6 +63,7 @@
     dir: 1,
     chosen: new Set(),
     selectAllMatching: false,
+    selectionVersion: 0,
     dirty: false,
     pendingReload: false,
     lastDetailAt: 0,
@@ -81,6 +82,9 @@
   const albumCache = new Map();
   let searchTimer = 0;
   let emptyRowNode = null;
+  // 上一轮的活跃行与已同步的选择版本：避免每秒对全表行强制重排。
+  let activeRowIds = new Set();
+  let selectionSynced = -1;
 
   // ---------------- 通用工具 ----------------
   function $(id) {
@@ -310,9 +314,15 @@
 
   function applyActiveProgress() {
     const map = activeForAlbum();
-    for (const entry of rowCache.values()) {
-      const progress = map.get(entry.file.file_id) || entry.file.progress || null;
-      updateProgress(entry, progress);
+    // 本轮与上一轮都没有活跃进度：什么也没变，直接早退。
+    if (!map.size && !activeRowIds.size) return;
+    // 只碰真的变了的行：新出现的活跃行，以及刚刚结束活跃的行。
+    const touched = new Set(activeRowIds);
+    for (const fileId of map.keys()) touched.add(fileId);
+    activeRowIds = new Set(map.keys());
+    for (const fileId of touched) {
+      const entry = rowCache.get(fileId);
+      if (entry) updateProgress(entry, map.get(fileId) || null);
     }
   }
 
@@ -888,11 +898,16 @@
     return ((state.album && state.album.files) || []).filter(file => !file.active);
   }
 
+  function bumpSelection() {
+    state.selectionVersion += 1;
+  }
+
   function selectPageAll(checked) {
     state.selectAllMatching = false;
     const list = selectablePageFiles();
     if (checked) list.forEach(file => state.chosen.add(file.file_id));
     else state.chosen.clear();
+    bumpSelection();
     renderSelection();
   }
 
@@ -903,6 +918,7 @@
     }
     if (checked) state.chosen.add(fileId);
     else state.chosen.delete(fileId);
+    bumpSelection();
     renderSelection();
   }
 
@@ -915,12 +931,14 @@
       state.selectAllMatching = true;
       state.chosen.clear();
     }
+    bumpSelection();
     renderSelection();
   }
 
   function clearSelection() {
     state.chosen.clear();
     state.selectAllMatching = false;
+    bumpSelection();
     renderSelection();
   }
 
@@ -949,7 +967,11 @@
       header.setAttribute('aria-label', '全选本页可勾选的文件');
     }
 
-    for (const entry of rowCache.values()) syncRowSelection(entry);
+    // 只有选中集或跨页全选标志变了，才重写行 className（会触发重排）。
+    if (selectionSynced !== state.selectionVersion) {
+      selectionSynced = state.selectionVersion;
+      for (const entry of rowCache.values()) syncRowSelection(entry);
+    }
 
     const picked = matching ? totalFiltered : state.chosen.size;
     const selection = $('selection');

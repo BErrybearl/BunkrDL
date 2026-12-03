@@ -47,13 +47,22 @@ class _Page(HTMLParser):
             self.heading.append(data)
 
 
+_ALBUM_FILES = re.compile(r"window\.albumFiles\s*=\s*")
+# Strings are matched atomically so punctuation inside filenames stays untouched.
+_TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|([A-Za-z_$][\w$]*)(?=\s*:)|,(?=\s*[}\]])', re.S)
+
+_CHALLENGE_MARKERS = (
+    'ddos-guard', '__cf_chl', 'cf-chl-', 'challenge-platform',
+    'just a moment...', 'checking your browser', 'attention required! | cloudflare',
+)
+_CHALLENGE_RE = re.compile('|'.join(map(re.escape, _CHALLENGE_MARKERS)), re.IGNORECASE)
+
+
 def _album_data(page):
-    match = re.search(r"window\.albumFiles\s*=\s*", page)
+    match = _ALBUM_FILES.search(page)
     if not match:
         raise BunkrError("相册页缺少文件清单")
     source = page[match.end():]
-    # Match strings atomically so punctuation inside filenames stays untouched.
-    tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|([A-Za-z_$][\w$]*)(?=\s*:)|,(?=\s*[}\]])', re.S)
 
     def convert(m):
         value = m.group()
@@ -67,7 +76,7 @@ def _album_data(page):
         return '"' + value + '"'
 
     try:
-        data, _ = json.JSONDecoder().raw_decode(tokens.sub(convert, source).lstrip())
+        data, _ = json.JSONDecoder().raw_decode(_TOKENS.sub(convert, source).lstrip())
         if not isinstance(data, list) or any(not isinstance(x, dict) for x in data):
             raise ValueError
         return data
@@ -82,13 +91,25 @@ def _maintenance(value):
 
 def check_challenge(headers, body):
     """Shared by metadata requests and streamed CDN responses."""
-    headers = {k.lower(): str(v).lower() for k, v in headers.items()}
-    if isinstance(body, bytes):
-        body = body.decode('utf-8', errors='ignore')
-    if headers.get('cf-mitigated') == 'challenge' or any(marker in body.lower() for marker in (
-            'ddos-guard', '__cf_chl', 'cf-chl-', 'challenge-platform',
-            'just a moment...', 'checking your browser', 'attention required! | cloudflare')):
+    mitigated = headers.get('cf-mitigated')
+    if mitigated is None:
+        # A plain dict may carry a differently cased header name.
+        mitigated = next((value for key, value in headers.items()
+                          if str(key).lower() == 'cf-mitigated'), None)
+    if str(mitigated).strip().lower() == 'challenge':
         raise ChallengeRequired('站点要求人机验证，已停止任务')
+    text = body.decode('utf-8', errors='ignore') if isinstance(body, bytes) else body
+    if _CHALLENGE_RE.search(text or ''):
+        raise ChallengeRequired('站点要求人机验证，已停止任务')
+
+
+def _text(response):
+    """Decode a response body once and reuse it on later reads."""
+    cached = getattr(response, '_bunkrdl_text', None)
+    if cached is None:
+        cached = response.text
+        response._bunkrdl_text = cached
+    return cached
 
 
 class _MirrorForbidden(ChallengeRequired):
@@ -151,7 +172,7 @@ class BunkrClient:
                             config=self.config)
                 raise
             response.encoding = "utf-8"
-            body = response.text
+            body = _text(response)
             status = response.status_code
             log_request(stage, method, url, status=status,
                         retry_after=response.headers.get("Retry-After"),
@@ -194,7 +215,13 @@ class BunkrClient:
                     error = BunkrError("服务器重定向缺少地址")
                     tag_error(error, stage, url)
                     raise error
-                url = urljoin(url, location)
+                target = urljoin(url, location)
+                parts = urlsplit(target)
+                if parts.scheme not in ("http", "https") or not parts.netloc:
+                    error = BunkrError("服务器重定向地址无效")
+                    tag_error(error, stage, url)
+                    raise error
+                url = target
                 if method != "GET" and status in (301, 302, 303):
                     method = "GET"
                     kwargs.pop("json", None)
@@ -282,11 +309,12 @@ class BunkrClient:
         query = dict(parse_qsl(parts.query), advanced="1")
         response = self._page(urlunsplit(parts._replace(query=urlencode(query), fragment="")))
         try:
-            page = _Page(response.text)
+            text = _text(response)
+            page = _Page(text)
             title = html.unescape(page.meta.get("og:title", "")) or album_id
             root = urlunsplit(urlsplit(response.url)._replace(path="", query="", fragment=""))
             files = []
-            for item in _album_data(response.text):
+            for item in _album_data(text):
                 try:
                     slug = str(item["slug"])
                     name = item.get("original") or item.get("name") or slug
@@ -311,7 +339,7 @@ class BunkrClient:
         _, slug = self._input(url, "f|v|i|d")
         response = self._page(url)
         try:
-            page = _Page(response.text)
+            page = _Page(_text(response))
             if not page.file_id:
                 raise BunkrError("文件页缺少 data-file-id")
             name = unquote(html.unescape("".join(page.heading).strip() or page.meta.get("og:title", ""))) or slug

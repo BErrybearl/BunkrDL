@@ -18,8 +18,8 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
-from .guard import Pacer
-from .messages import (BODY_BREAK_TYPES, body_read_broken, describe_error, error_context,
+from .guard import Pacer, quick_delay
+from .messages import (BODY_BREAK_TYPES, describe_error, error_context, error_detail,
                        error_kind)
 from .names import unique_names, _numbered
 from .requestlog import STAGE_BODY, log_request, tag_error
@@ -34,7 +34,8 @@ ROUND_RETRY_KINDS = ('rate_limited', 'transient', 'maintenance', 'size_mismatch'
 # than a requests one; those must be recorded as a failure, not escape the queue.
 DOWNLOAD_ERRORS = (BunkrError, requests.RequestException, OSError) + BODY_BREAK_TYPES
 
-_URL = re.compile(r'https?://\S+')
+# Kept as a module-level alias: tests and callers import downloader._detail.
+_detail = error_detail
 
 
 class DownloadStopped(Exception):
@@ -55,38 +56,16 @@ def _update(store, record, **values):
         setattr(record, key, value)
 
 
-def _detail(error) -> str:
-    """Short technical reason for describe_error, never carrying a signed URL."""
-    if isinstance(error, requests.Timeout):
-        text = '连接超时'
-    elif isinstance(error, RateLimited):
-        text = str(error) or '请求受限'
-    elif isinstance(error, BunkrError):
-        text = str(error)
-    elif body_read_broken(error):
-        # The headers arrived and the body then stopped: say so, instead of the
-        # misleading file-write wording an OSError subclass would otherwise get.
-        text = '下载中断'
-    elif isinstance(error, requests.ConnectionError):
-        text = '连接失败'
-    elif isinstance(error, OSError):
-        text = '文件写入失败'
-    else:
-        text = str(error)
-    text = _URL.sub('[地址已省略]', text or '未知错误')
-    return text.strip().splitlines()[0][:120]
-
-
 def _reject_redirect(path):
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise BunkrError('目标路径是符号链接或目录，拒绝写入')
 
 
-def _target(store, record, dest_dir):
+def _target(store, record, dest_dir, names=None):
     root = Path(dest_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    records = store.list_files(record.album_id)
-    names = unique_names(records)
+    if names is None:
+        names = unique_names(store.list_files(record.album_id))
     base = names[record.file_id]
     reserved = {v.casefold() for k, v in names.items() if k != record.file_id}
     owner = (record.album_id, record.file_id)
@@ -123,8 +102,8 @@ def _target(store, record, dest_dir):
 
 def _partial_paths(target, record):
     ident = hashlib.sha256((record.album_id + ':' + record.file_id).encode()).hexdigest()[:16]
-    number = 0
-    while True:
+    # A bounded search: a folder full of foreign partials must fail, not spin.
+    for number in range(64):
         token = ident if not number else hashlib.sha256(f'{ident}:{number}'.encode()).hexdigest()[:16]
         suffix = f'.{token}.bunkrdl.part'
         part = target.with_name(target.name + suffix)
@@ -142,7 +121,7 @@ def _partial_paths(target, record):
             return part, meta, owner
         if not part.exists() and not meta.exists():
             return part, meta, {}
-        number += 1
+    raise BunkrError('续传临时文件过多，无法分配新的临时文件名')
 
 
 def _retry_after(value):
@@ -208,7 +187,9 @@ def _reject_error_page(path, record):
     if content_check(path, record)[0]:
         return
     _discard_owned_partial(path, record)
-    raise BunkrError('本地文件内容校验失败：服务器返回错误页或内容无效')
+    error = BunkrError('本地文件内容校验失败：服务器返回错误页或内容无效')
+    error.invalid_local = True
+    raise error
 
 
 def _completed_local(record):
@@ -291,7 +272,8 @@ def _body_response(transport, url, headers, config, throttle, stop_event):
 
 
 def download_file(client, store, record, dest_dir, config, on_event=None,
-                  session=None, clock=time.monotonic, stop_event=None, reserve_lock=None):
+                  session=None, clock=time.monotonic, stop_event=None, reserve_lock=None,
+                  names=None):
     from .reconcile import content_check
 
     link = None
@@ -309,7 +291,8 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
             if recovered is not None:
                 _update(store, record, status='done', last_error=None)
             else:
-                target = _target(store, record, dest_dir)
+                target = (_target(store, record, dest_dir) if names is None
+                          else _target(store, record, dest_dir, names=names))
                 owned_done = record.status == 'done' and record.local_path == str(target)
                 _update(store, record, status='downloading', attempts=record.attempts + 1,
                         last_error=None, local_path=str(target))
@@ -458,7 +441,9 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
                 if not acceptable:
                     partial.unlink()
                     metadata.unlink()
-                    raise BunkrError('文件内容校验失败：服务器返回错误页或内容无效')
+                    error = BunkrError('文件内容校验失败：服务器返回错误页或内容无效')
+                    error.invalid_local = True
+                    raise error
                 if ((expected_bytes is not None and downloaded - offset != expected_bytes)
                         or (total is not None and downloaded != total)):
                     raise BunkrError(f'文件大小不符：预期 {total}，实际 {downloaded}')
@@ -484,12 +469,17 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
         kind = error_kind(error)
         message = describe_error(kind, _detail(error), **error_context(error))
         # A failed body download must not keep showing an old link's validity.
-        _update(store, record, status='failed', last_error=message,
-                link_url=None, link_expires=None)
+        fields = dict(status='failed', last_error=message, link_url=None, link_expires=None)
+        if getattr(error, 'invalid_local', False):
+            # The recorded local path is an error page; drop it so a retry is not
+            # rejected forever by the same bad "already complete" candidate.
+            fields['local_path'] = None
+        _update(store, record, **fields)
         store.remember_action(record.album_id, record.file_id, 'download')
         _emit(on_event, 'failed', record, error_kind=kind, message=message)
         if kind == 'transient':
             replacement = TransientError(_detail(error))
+            replacement.retry_after = getattr(error, 'retry_after', None)
             tag_error(replacement, getattr(error, 'stage', None),
                       host=getattr(error, 'host', None))
             raise replacement from None
@@ -499,19 +489,6 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
 def _with_prefix(prefix, chunks):
     yield prefix
     yield from chunks
-
-
-def quick_delay(config, attempt, error):
-    """5s, 10s, ... respecting Retry-After up to quick_backoff_max."""
-    retry_after = getattr(error, 'retry_after', None)
-    if retry_after is not None:
-        try:
-            value = float(retry_after)
-        except (TypeError, ValueError, OverflowError):
-            value = float('nan')
-        if math.isfinite(value) and value >= 0:
-            return min(value, config.quick_backoff_max)
-    return min(config.quick_backoff_max, 5.0 * 2 ** min(attempt, 10))
 
 
 def _persist_backoff(pacer, store, until):
@@ -530,8 +507,15 @@ def run_queue(client, store, album_id, dest_dir, config, kinds=None,
                   stop_event=stop_event, on_event=on_event)
     excluded = set(exclude_ids or ())
     only = None if only_ids is None else set(only_ids)
-    records = [r for r in store.list_files(album_id, kinds=kinds)
-               if r.status in ('pending', 'failed') and r.file_id not in excluded
+    all_records = store.list_files(album_id)
+    # Whole-album names are stable for every file this queue touches; computing
+    # them once removes one album scan per file from _target().
+    names = unique_names(all_records)
+    if kinds is not None:
+        kinds = (kinds,) if isinstance(kinds, str) else tuple(kinds)
+    records = [r for r in all_records
+               if (kinds is None or r.kind in kinds) and r.status in ('pending', 'failed')
+               and r.file_id not in excluded
                and (only is None or r.file_id in only)]
     failed_kinds = {}
     positions = {r.file_id: index for index, r in enumerate(records, 1)}
@@ -557,7 +541,7 @@ def run_queue(client, store, album_id, dest_dir, config, kinds=None,
             for attempt in range(config.quick_retries + 1):
                 try:
                     download_file(client, store, record, dest_dir, config,
-                                  on_event=file_event, stop_event=stop_event)
+                                  on_event=file_event, stop_event=stop_event, names=names)
                     failed_kinds.pop(record.file_id, None)
                     limited_failure = False
                     break

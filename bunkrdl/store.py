@@ -32,12 +32,27 @@ def _absolute_path_key(path):
     return _path_key(path) if path and Path(path).is_absolute() else None
 
 
+def _prefix_bounds(prefix):
+    """Exact range for a prefix scan on the meta primary-key index."""
+    return prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+def file_record(store, album_id, file_id):
+    """One record via the indexed lookup, falling back for simple test stores."""
+    get = getattr(store, 'get_file', None)
+    if callable(get):
+        return get(album_id, file_id)
+    return next((record for record in store.list_files(album_id)
+                 if record.file_id == file_id), None)
+
+
 class Store:
     def __init__(self, db_path):
         if str(db_path) != ":memory:":
             Path(db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
             db_path = str(Path(db_path).expanduser())
         self._lock = threading.RLock()
+        self._closed = False
         self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.create_function('path_key', 1, _path_key)
@@ -119,6 +134,25 @@ class Store:
             self._db.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                              (key, str(value)))
 
+    def set_meta_many(self, mapping):
+        """Write several meta keys in one transaction (one fsync, not N)."""
+        rows = [(str(key), str(value)) for key, value in mapping.items()]
+        if not rows:
+            return
+        with self._lock, self._db:
+            self._db.executemany(
+                "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                rows,
+            )
+
+    def get_album_meta(self, album_id):
+        """Album row without loading its files; None when the album is gone."""
+        with self._lock:
+            row = self._db.execute(
+                'SELECT album_id, title, url, added_at, dest_dir, hidden '
+                'FROM albums WHERE album_id=?', (album_id,)).fetchone()
+        return dict(row) if row is not None else None
+
     def upsert_album(self, album):
         self._upsert_album(album, count_diff=False)
 
@@ -161,17 +195,19 @@ class Store:
             return Album(row["album_id"], row["title"], row["url"], files)
 
     def list_albums(self, include_hidden=False):
+        query = 'SELECT album_id, title, url, added_at FROM albums'
+        if not include_hidden:
+            query += ' WHERE COALESCE(hidden, 0)=0'
         with self._lock:
+            # One grouped scan instead of one status query per album.
+            grouped = {}
+            for album_id, status, count in self._db.execute(
+                    'SELECT album_id, status, COUNT(*) FROM files GROUP BY album_id, status'):
+                grouped.setdefault(album_id, {})[status] = count
             result = []
-            query = 'SELECT album_id, title, url, added_at FROM albums'
-            if not include_hidden:
-                query += ' WHERE COALESCE(hidden, 0)=0'
             for row in self._db.execute(query + ' ORDER BY added_at, album_id').fetchall():
                 counts = dict.fromkeys(STATUSES, 0)
-                counts.update(dict(self._db.execute(
-                    "SELECT status, COUNT(*) FROM files WHERE album_id=? GROUP BY status",
-                    (row["album_id"],),
-                ).fetchall()))
+                counts.update(grouped.get(row['album_id'], {}))
                 result.append(AlbumSummary(**dict(row), counts=counts))
             return result
 
@@ -294,6 +330,30 @@ class Store:
                 params * 2,
             ).fetchone() is not None
 
+    def queued_file_ids(self, album_id) -> list[str]:
+        """File ids whose work item has not started yet, in FIFO order."""
+        with self._lock:
+            return [row[0] for row in self._db.execute(
+                "SELECT file_id FROM work_items WHERE album_id=? AND state='queued' "
+                'ORDER BY seq, work_id', (album_id,))]
+
+    def local_path_owners(self) -> dict[str, set[tuple[str, str]]]:
+        """Every claimed local path key -> {(album_id, file_id)}.
+
+        Uses the same normalisation as is_local_path_claimed and joins the
+        albums table, so records of a deleted album never reserve a path.
+        """
+        with self._lock:
+            rows = self._db.execute(
+                'SELECT f.album_id, f.file_id, f.local_path, f.local_path_key FROM files f '
+                'JOIN albums a ON a.album_id=f.album_id '
+                "WHERE f.local_path IS NOT NULL AND f.local_path <> ''").fetchall()
+        owners = {}
+        for row in rows:
+            key = row['local_path_key'] or _path_key(row['local_path'])
+            owners.setdefault(key, set()).add((row['album_id'], row['file_id']))
+        return owners
+
     def album_counts(self, album_id: str) -> dict[str, int]:
         with self._lock:
             counts = dict(self._db.execute('SELECT status, COUNT(*) FROM files WHERE album_id=? GROUP BY status',
@@ -324,7 +384,9 @@ class Store:
         page_size = max(1, min(page_size, 500))
         with self._lock, self._db:
             # 计数和取页共用一个读快照，避免其他连接写入时分页错位。
-            self._db.execute('BEGIN')
+            # 连接若已由隐式事务打开，再发 BEGIN 会报错；仅在空闲时显式开启。
+            if not self._db.in_transaction:
+                self._db.execute('BEGIN')
             total = self._db.execute(f'SELECT COUNT(*) FROM files WHERE {clause}', params).fetchone()[0]
             pages = max(1, (total + page_size - 1) // page_size)
             page = max(1, min(page, pages))
@@ -372,8 +434,10 @@ class Store:
     # never start with an album id.
     @staticmethod
     def _meta_keys(db, prefix) -> list[str]:
+        # A range scan on the meta primary key; substr() would scan every row.
         return [row[0] for row in db.execute(
-            'SELECT key FROM meta WHERE substr(key, 1, ?)=?', (len(prefix), prefix))]
+            'SELECT key FROM meta WHERE key >= ? AND key < ?',
+            _prefix_bounds(prefix))]
 
     @staticmethod
     def _file_scope(album_id, file_ids, statuses):
@@ -451,4 +515,7 @@ class Store:
 
     def close(self):
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._db.close()

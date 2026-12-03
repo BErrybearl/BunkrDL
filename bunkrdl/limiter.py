@@ -168,9 +168,14 @@ class RateLimitGate:
                     'streak': self.streak, 'probe': self.probe}
 
     def _save(self):
-        self.store.set_meta(self.DEADLINE, str(self.until))
-        self.store.set_meta(self.STREAK, str(self.streak))
-        self.store.set_meta(self.PROBE, '1' if self.probe else '0')
+        values = {self.DEADLINE: str(self.until), self.STREAK: str(self.streak),
+                  self.PROBE: '1' if self.probe else '0'}
+        save = getattr(self.store, 'set_meta_many', None)
+        if callable(save):
+            save(values)
+        else:
+            for key, value in values.items():
+                self.store.set_meta(key, value)
 
 
 class LaneLimiter:
