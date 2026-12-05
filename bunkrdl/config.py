@@ -88,7 +88,7 @@ class Config:
 
     # Web
     web_host: str = "127.0.0.1"
-    web_port: int = 8765
+    web_port: int = 8766
 
 
 def config_path(path=None) -> Path:

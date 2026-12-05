@@ -271,9 +271,30 @@
     pollOnce();
   }
 
+  let keepaliveSource = null;
+
+  function startKeepalive() {
+    if (typeof EventSource !== 'function' || keepaliveSource) return;
+    try {
+      keepaliveSource = new EventSource('/api/keepalive');
+    } catch {
+      keepaliveSource = null;
+      return;
+    }
+    window.addEventListener('pagehide', stopKeepalive);
+  }
+
+  function stopKeepalive() {
+    if (keepaliveSource) {
+      try { keepaliveSource.close(); } catch {}
+      keepaliveSource = null;
+    }
+  }
+
   function stopPolling() {
     clearTimeout(state.pollTimer);
     state.pollTimer = 0;
+    stopKeepalive();
   }
 
   function applyEvents(events) {
@@ -1504,6 +1525,7 @@
     const match = String(location.hash || '').match(/^#a=([A-Za-z0-9_-]+)$/);
     if (match) guard(() => openAlbum(match[1]));
     else setPane('guide');
+    startKeepalive();
     startPolling();
   }
 

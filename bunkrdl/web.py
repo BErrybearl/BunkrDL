@@ -5,6 +5,7 @@ import importlib
 import json
 import math
 import re
+import select
 import socket
 import socketserver
 import threading
@@ -37,6 +38,7 @@ _STATUS_RANK = {status: rank for rank, status in
                 enumerate(('pending', 'downloading', 'failed', 'exported', 'done', 'skipped'))}
 _SHUTDOWN_DELAY = 0.08
 _CLOSE_GRACE = 2.0
+_KEEPALIVE_PING = 10.0
 # 超大正文只丢弃开头这一小段再关连接，绝不把几 GB 的请求体读完。
 _DRAIN_LIMIT = 1048576
 _DRAIN_GRACE = 1.0
@@ -500,14 +502,21 @@ def make_server(config, store=None, host=None, port=None):
                 parts = urlsplit(self.path)
                 path = unquote(parts.path)
                 if path in ("/", "/index.html"):
+                    server.touch_activity()
                     self.send_data(200, page_html(), "text/html; charset=utf-8")
                 elif path.startswith("/static/"):
+                    server.touch_activity()
                     self.send_static(path)
+                elif path == "/api/keepalive":
+                    self.keepalive()
                 elif path == "/api/state":
+                    server.touch_activity()
                     self.state()
                 elif path == "/api/settings":
+                    server.touch_activity()
                     self.send_data(200, settings_payload())
                 else:
+                    server.touch_activity()
                     match = re.fullmatch(r"/api/albums/([A-Za-z0-9_-]+)", path)
                     if match:
                         self.album_detail(match[1], parse_qs(parts.query, keep_blank_values=True))
@@ -515,6 +524,35 @@ def make_server(config, store=None, host=None, port=None):
                         self.send_data(404, {"error": "地址不存在"})
             except Exception as exc:
                 self.fail(exc)
+
+        def keepalive(self):
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", _CSP)
+            self.end_headers()
+            server.client_connected()
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                next_ping = time.monotonic() + server.keepalive_ping
+                while not server.idle_stop.is_set():
+                    wait = min(0.25, max(0.05, next_ping - time.monotonic()))
+                    readable, _, _ = select.select([self.connection], [], [], wait)
+                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                        break
+                    now = time.monotonic()
+                    if now >= next_ping:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        next_ping = now + server.keepalive_ping
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                server.client_disconnected()
 
         def send_static(self, path):
             entry = _STATIC_ROUTES.get(path)
@@ -776,6 +814,7 @@ def make_server(config, store=None, host=None, port=None):
 
             def stop():
                 time.sleep(_SHUTDOWN_DELAY)
+                server.idle_stop.set()
                 try:
                     coordinator.pause_all()
                 except Exception:
@@ -953,7 +992,78 @@ def make_server(config, store=None, host=None, port=None):
             self._inflight = 0
             # 处理并发上限，防止大量连接把处理线程和内存吃满。
             self.slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+            # 网页保活与空闲自动退出状态。
+            self._activity_lock = threading.Lock()
+            self._active_clients = 0
+            self._seen_client = False
+            now = time.monotonic()
+            self._started_at = now
+            self._last_empty_at = now
+            self.keepalive_ping = _KEEPALIVE_PING
+            self.idle_stop = threading.Event()
             super().__init__(*args, **kwargs)
+
+        def client_connected(self):
+            with self._activity_lock:
+                self._active_clients += 1
+                self._seen_client = True
+
+        def client_disconnected(self):
+            with self._activity_lock:
+                if self._active_clients > 0:
+                    self._active_clients -= 1
+                if self._active_clients == 0:
+                    self._last_empty_at = time.monotonic()
+
+        def touch_activity(self):
+            with self._activity_lock:
+                self._last_empty_at = time.monotonic()
+
+        def has_active_work(self):
+            snap = coordinator.snapshot()
+            if snap.get("active"):
+                return True
+            if not snap.get("paused") and snap.get("queued", 0) > 0:
+                return True
+            return False
+
+        def should_idle_shutdown(self, *, idle_timeout, startup_grace, now=None):
+            if idle_timeout <= 0:
+                return False
+            current = time.monotonic() if now is None else float(now)
+            with self._activity_lock:
+                if self._active_clients > 0:
+                    return False
+                if self.has_active_work():
+                    self._last_empty_at = current
+                    return False
+                if not self._seen_client:
+                    return (current - self._started_at) >= max(idle_timeout, startup_grace)
+                return (current - self._last_empty_at) >= idle_timeout
+
+        def start_idle_watchdog(self, *, idle_timeout, startup_grace=60.0, poll_interval=1.0):
+            if idle_timeout <= 0:
+                return None
+            interval = max(0.05, min(float(poll_interval), idle_timeout / 4.0 if idle_timeout > 0 else 1.0))
+
+            def watch():
+                while not self.idle_stop.wait(interval):
+                    if self.should_idle_shutdown(idle_timeout=idle_timeout, startup_grace=startup_grace):
+                        self.idle_stop.set()
+                        for connection in list(self.connections):
+                            try:
+                                connection.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        try:
+                            self.shutdown()
+                        except Exception:
+                            pass
+                        return
+
+            thread = threading.Thread(target=watch, name="bunkrdl-idle-watchdog", daemon=True)
+            thread.start()
+            return thread
 
         def acquire_slot(self):
             return self.slots.acquire(timeout=_SLOT_WAIT)
@@ -988,6 +1098,7 @@ def make_server(config, store=None, host=None, port=None):
                 if self._closed:
                     return
                 self._closed = True
+                self.idle_stop.set()
                 # 先关监听套接字，再断开空闲长连接，最后限时等在途请求收尾；
                 # daemon 处理线程不会被无限等待。
                 socketserver.TCPServer.server_close(self)

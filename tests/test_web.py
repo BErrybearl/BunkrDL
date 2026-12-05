@@ -779,6 +779,31 @@ class WebTests(unittest.TestCase):
             web_module.serve(self.config, self.store, open_browser=True,
                              opener=Mock(side_effect=RuntimeError('no browser')))
 
+    def test_keepalive_and_idle_auto_shutdown(self):
+        import http.client
+        self.server.keepalive_ping = 0.05
+        # 有活跃下载任务时，即使断开网页也不能误杀
+        self.q.data['active'] = [{'album_id': 'a1', 'file_id': 'f1'}]
+        self.server.start_idle_watchdog(idle_timeout=0.25, startup_grace=0.5, poll_interval=0.05)
+
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        conn.request('GET', '/api/keepalive')
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(resp.getheader('Content-Type', '').startswith('text/event-stream'))
+        self.assertIn(b'connected', resp.readline())
+
+        resp.close()
+        conn.close()
+        time.sleep(0.35)
+        self.assertTrue(self.thread.is_alive())
+
+        # 下载结束后超过空闲宽限期，服务自动退出
+        self.q.data['active'] = []
+        self.q.data['queued'] = 0
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+
 
 class PagedAlbumApiTests(unittest.TestCase):
     """真实 Store + 假调度器：服务端分页、筛选、排序与跨页批量操作。"""

@@ -14,9 +14,23 @@ from .guard import JobLock
 from .models import JobBusy
 
 TITLE = 'Bunkr 下载'
-DEFAULT_URL = 'http://127.0.0.1:8765/'
+DEFAULT_URL = 'http://127.0.0.1:8766/'
 # 服务绑定后稍等片刻再打开浏览器，避免页面抢先请求还没就绪。
 OPEN_DELAY = .15
+DEFAULT_IDLE_TIMEOUT = 20.0
+STARTUP_IDLE_GRACE = 60.0
+
+
+def default_idle_timeout():
+    raw = os.environ.get('BUNKRDL_IDLE_TIMEOUT', '').strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return DEFAULT_IDLE_TIMEOUT
 
 
 def notify(message):
@@ -136,12 +150,15 @@ def run(config, *, open_browser=True, opener=None, factory=None):
             return 1
         url = f'http://127.0.0.1:{server.server_port}/'
         instance.write_endpoint(server.server_port)
+        idle_timeout = default_idle_timeout()
+        if idle_timeout > 0 and hasattr(server, 'start_idle_watchdog'):
+            server.start_idle_watchdog(idle_timeout=idle_timeout, startup_grace=STARTUP_IDLE_GRACE)
         if open_browser:
             timer = threading.Timer(OPEN_DELAY, _browser_open, args=(opener, url))
             timer.daemon = True
             timer.start()
         try:
-            # 主线程阻塞；网页端请求关闭或 Ctrl+C 都会让 serve_forever 结束。
+            # 主线程阻塞；网页端请求关闭、空闲自动退出或 Ctrl+C 都会让 serve_forever 结束。
             server.serve_forever()
         except KeyboardInterrupt:
             pass
