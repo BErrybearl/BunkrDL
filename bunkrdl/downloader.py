@@ -4,21 +4,19 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-import math
 import os
 import random
 import re
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
 from .guard import Pacer, quick_delay
+from .limiter import parse_retry_after
 from .messages import (BODY_BREAK_TYPES, describe_error, error_context, error_detail,
                        error_kind)
 from .names import unique_names, _numbered
@@ -67,7 +65,6 @@ def _target(store, record, dest_dir, names=None):
     if names is None:
         names = unique_names(store.list_files(record.album_id))
     base = names[record.file_id]
-    reserved = {v.casefold() for k, v in names.items() if k != record.file_id}
     owner = (record.album_id, record.file_id)
     claim_lookup = getattr(store, 'is_local_path_claimed', None)
     if callable(claim_lookup):
@@ -91,11 +88,16 @@ def _target(store, record, dest_dir, names=None):
                 return previous
     candidate = root / base
     number = 1
+    reserved = None
     while True:
         _reject_redirect(candidate)
-        if (not candidate.exists() and not is_claimed(candidate)
-                and (number == 1 or candidate.name.casefold() not in reserved)):
-            return candidate
+        if not candidate.exists() and not is_claimed(candidate):
+            if number == 1:
+                return candidate
+            if reserved is None:
+                reserved = {v.casefold() for k, v in names.items() if k != record.file_id}
+            if candidate.name.casefold() not in reserved:
+                return candidate
         number += 1
         candidate = root / _numbered(base, number)
 
@@ -122,24 +124,6 @@ def _partial_paths(target, record):
         if not part.exists() and not meta.exists():
             return part, meta, {}
     raise BunkrError('续传临时文件过多，无法分配新的临时文件名')
-
-
-def _retry_after(value):
-    if not value:
-        return None
-    try:
-        number = float(value)
-        if not math.isfinite(number) or number < 0:
-            return None
-        return number
-    except (ValueError, TypeError, OverflowError):
-        try:
-            date = parsedate_to_datetime(value)
-            if date.tzinfo is None:
-                date = date.replace(tzinfo=timezone.utc)
-            return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
-        except (ValueError, TypeError, OverflowError):
-            return None
 
 
 # Statuses that may still claim an already published file.
@@ -365,7 +349,7 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
                         maintenance = maintenance or b'maintenance' in tail
                 if response.status_code in (429, 503):
                     raw_retry = response.headers.get('Retry-After')
-                    retry_after = _retry_after(raw_retry)
+                    retry_after = parse_retry_after(raw_retry)
                     if raw_retry is not None and retry_after is None:
                         _emit(on_event, 'invalid_time', record, message='忽略非法 Retry-After')
                     detail = '：服务器维护中' if maintenance else ''

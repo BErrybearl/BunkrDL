@@ -6,7 +6,9 @@ os.environ["BUNKRDL_HOME"] = os.path.join(tempfile.gettempdir(), f"bunkrdl-tests
 
 import json
 import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,6 +59,11 @@ class Handler(BaseHTTPRequestHandler):
             self.server.once += 1
             self.send_response(429)
             self.send_header('Retry-After', '2')
+            self.end_headers()
+            return
+        if self.path == '/dated-limit':
+            self.send_response(429)
+            self.send_header('Retry-After', 'Thu, 01 Jan 2099 00:00:00 -0000')
             self.end_headers()
             return
         if self.path == '/unavailable':
@@ -421,6 +428,14 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual(self.events[-1]['error_kind'], 'rate_limited')
         self.assertEqual(self.record().status, 'failed')
         self.assertFalse((self.dest / '0.bin').exists())
+
+    def test_cdn_retry_after_date_without_tzinfo_is_utc(self):
+        self.client.routes['0'] = '/dated-limit'
+        with self.assertRaises(RateLimited) as caught:
+            self.single()
+        expected = datetime(2099, 1, 1, tzinfo=timezone.utc).timestamp() - time.time()
+        self.assertAlmostEqual(caught.exception.retry_after, expected, delta=2)
+        self.assertFalse(any(event['type'] == 'invalid_time' for event in self.events))
 
     def test_hidden_album_reserved_path_is_not_used_by_real_download(self):
         claimed = (self.dest / '0.bin').resolve()

@@ -11,7 +11,7 @@ import time
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from bunkrdl.config import Config
 from bunkrdl.jobqueue import Coordinator
@@ -32,8 +32,8 @@ class FakeStore:
             self.records[album, file_id] = FileRecord(file_id, file_id + '.jpg', file_id,
                 'https://example.test/f/' + file_id, album_id=album, kind=kind, status=status, size=1000)
 
-    def get_album(self, album):
-        return SimpleNamespace(album_id=album) if any(a == album for a, _ in self.records) else None
+    def get_album_meta(self, album):
+        return {'album_id': album} if any(a == album for a, _ in self.records) else None
 
     def list_files(self, album, status=None):
         return [replace(r) for (a, _), r in self.records.items()
@@ -47,6 +47,10 @@ class FakeStore:
             self.calls_after_close += 1
             raise AssertionError('store used after close')
         self.meta[key] = str(value)
+
+    def set_meta_many(self, mapping):
+        for key, value in mapping.items():
+            self.set_meta(key, value)
 
     def remember_action(self, album, file_id, action):
         self.set_meta(f'web:{album}:last_action:{file_id}', action)
@@ -567,18 +571,19 @@ class CoordinatorTests(unittest.TestCase):
         class TrackingOps(Ops):
             def __init__(self):
                 super().__init__()
-                self.live, self.shared = [], []
+                self.live, self.shared = set(), []
 
             def run(self, ctx, album, file_id, action):
+                client_id = id(ctx.client)
                 with self.condition:
-                    if any(live is ctx.client for live in self.live):
+                    if client_id in self.live:
                         self.shared.append(ctx.client)
-                    self.live.append(ctx.client)
+                    self.live.add(client_id)
                 try:
                     return super().run(ctx, album, file_id, action)
                 finally:
                     with self.condition:
-                        self.live.remove(ctx.client)
+                        self.live.discard(client_id)
 
         self.ops = TrackingOps()
         self.q.ops = self.ops
@@ -825,6 +830,21 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual({w.file_id: w.action for w in self.store.list_work_items()},
                          {'1': 'link', '2': 'download'})
 
+    def test_retry_failed_batches_mixed_actions_and_combines_results(self):
+        self.store.add_files('a', ['1', '2', '3', '4'], status='failed')
+        self.store.remember_action('a', '1', 'link')
+        self.store.remember_action('a', '3', 'link')
+        self.q.start()
+        self.q.pause_all()
+        self.q.enqueue('a', ['1'], 'link')
+        self.q.enqueue('a', ['2'], 'link')
+        with patch.object(self.q, 'enqueue', wraps=self.q.enqueue) as enqueue:
+            result = self.q.retry_failed('a')
+        self.assertEqual(enqueue.call_args_list, [call('a', ['1', '3'], 'link'),
+                                                  call('a', ['2', '4'], 'download')])
+        self.assertEqual((result.added, result.already, result.replaced), (2, 1, 1))
+        self.assertEqual(set(result.work_ids), set(self.store.work))
+
     def test_speed_is_sampled_per_file_then_summed_and_expires(self):
         self.add(('1', '2'))
         self.begin(('1', '2'))
@@ -890,6 +910,29 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(next(iter(self.store.work.values())).state, 'running')
         with self.assertRaises(Busy):
             self.q.enqueue('a', ['1'], 'download')
+
+    def test_client_created_after_close_is_released(self):
+        self.add(('1',))
+        entered, release = threading.Event(), threading.Event()
+        client = SimpleNamespace(session=Mock())
+
+        def factory(throttle):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('client factory did not resume')
+            return client
+
+        self.q.client_factory = factory
+        self.begin(('1',))
+        try:
+            self.assertTrue(entered.wait(2))
+            self.q.close(0)
+        finally:
+            release.set()
+        self.idle()
+        client.session.close.assert_called_once_with()
+        self.assertEqual(self.q._clients, {})
+        self.assertEqual(self.ops.calls, [])
 
     def test_per_slot_gap_and_client_reuse(self):
         self.add(('1', '2'))
@@ -1028,6 +1071,26 @@ class CoordinatorTests(unittest.TestCase):
         self.ops.wait_calls(3)
         self.assertEqual(self.ops.calls[-1][1], '3')
 
+    def test_apply_runtime_config_updates_shared_limiter_and_validates_both_lanes(self):
+        client = self.q.new_client()
+        until = self.q.register_rate_limit()
+        config = replace(self.config, image_concurrency=3, video_concurrency=1,
+                         web_request_interval=0.25, web_cooldown=240)
+        with self.assertRaises(ValueError):
+            self.q.apply_runtime_config(replace(config, video_concurrency=4))
+        self.assertEqual(self.q.snapshot()['lanes']['image']['setting'], 2)
+        self.assertEqual(client.throttle.interval, self.config.web_request_interval)
+
+        snapshot = self.q.apply_runtime_config(config)
+        self.assertEqual({key: lane['setting'] for key, lane in snapshot['lanes'].items()},
+                         {'image': 3, 'video': 1})
+        self.assertEqual(snapshot['lanes']['image']['cooldown_until'], until)
+        self.assertEqual(client.throttle.interval, 0.25)
+        self.assertEqual(self.q._gate.delay(), 240)
+        self.assertEqual(self.store.meta['web:lane:image:setting'], '3')
+        self.assertEqual(self.store.meta['web:lane:video:setting'], '1')
+        self.assertEqual(self.q.set_concurrency('image', 2)['lanes']['image']['setting'], 2)
+
     def test_purge_album_rejects_queued_and_running_work(self):
         self.add(('1', '2'))
         self.q.start()
@@ -1040,7 +1103,7 @@ class CoordinatorTests(unittest.TestCase):
             self.assertEqual(self.q.cancel_queued('a', ids), 1)
         self.assertEqual(len(self.store.list_files('a')), 2)
         self.assertEqual(self.q.purge_album('a'), 2)
-        self.assertIsNone(self.store.get_album('a'))
+        self.assertIsNone(self.store.get_album_meta('a'))
         self.assertEqual(self.store.list_files('a'), [])
         self.assertEqual(self.q.snapshot()['queued'], 0)
         # A missing album is not an error.
@@ -1143,7 +1206,7 @@ class CoordinatorTests(unittest.TestCase):
             cancelling.join(2)
             purging.join(2)
         self.assertEqual(outcome, {'cancelled': 2, 'purged': 2})
-        self.assertIsNone(self.store.get_album('a'))
+        self.assertIsNone(self.store.get_album_meta('a'))
 
     def test_purge_holds_the_process_lock_and_reads_inside_it(self):
         self.add(('1',))

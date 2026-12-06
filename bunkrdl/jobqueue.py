@@ -6,12 +6,15 @@ import json
 import threading
 import time
 from collections import Counter, deque
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 from . import messages
 from .guard import JobLock
 from .limiter import LaneLimiter, RateLimitGate, RequestThrottle
 from .models import STATUSES, JobBusy
+from .names import unique_names
+from .store import Store
 from .worktypes import (ACTIONS, DOWNLOAD, FAILED, INTERRUPTED, LINK, OK, QUEUED,
                         RUNNING, Busy, EnqueueResult, ItemResult, WorkContext, lane_of)
 
@@ -21,6 +24,11 @@ RATE_LIMIT_PAUSE = '被网站连续限速，已暂停。建议降低并发或等
 
 class _StoreClosed(Exception):
     pass
+
+
+@dataclass
+class _SlotContext(WorkContext):
+    names: dict[str, str] | None = None
 
 
 class _StoreLease:
@@ -57,8 +65,8 @@ class Coordinator:
         self.config, self.db_path, self.store = config, db_path, store
         self.client_factory, self.clock = client_factory, clock
         if ops is None:
-            from . import export, flows
-            ops = SimpleNamespace(download_once=flows.download_once,
+            from . import export
+            ops = SimpleNamespace(download_once=self._download_once,
                                   generate_link_once=export.generate_link_once)
         self.ops = ops
         self._lock = threading.RLock()
@@ -77,6 +85,9 @@ class Coordinator:
                                  clock=clock, gate=self._gate),
         }
         self._items, self._active, self._clients = {}, {}, {}
+        self._names_by_album = {}
+        self._names_data_version = None
+        self._names_checked = False
         self._events, self._failures = deque(maxlen=500), deque(maxlen=20)
         self._sequence = self._consecutive = 0
         self._paused = self._closed = self._started = self._initialized = False
@@ -93,6 +104,7 @@ class Coordinator:
         if self._job_lock is not None and not self._active:
             self._job_lock.__exit__(None, None, None)
             self._job_lock = None
+            self._names_checked = False
 
     def _ensure_open(self):
         if self._closed:
@@ -162,14 +174,19 @@ class Coordinator:
             self._release()
             clients = list(self._clients.values())
             self._clients.clear()
+            self._names_by_album.clear()
         for client in clients:
-            # Per-slot BunkrClient sessions are owned by the coordinator.
-            close = getattr(getattr(client, 'session', None), 'close', None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
+            self._close_client(client)
+
+    @staticmethod
+    def _close_client(client):
+        # Per-slot BunkrClient sessions are owned by the coordinator.
+        close = getattr(getattr(client, 'session', None), 'close', None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
     def mutate(self, fn, file_keys=()):
         with self._wake:
@@ -181,6 +198,12 @@ class Coordinator:
             try:
                 return fn()
             finally:
+                if keys:
+                    for album_id, _ in keys:
+                        self._names_by_album.pop(album_id, None)
+                else:
+                    # 添加、刷新相册通过这个入口写库，调用方可能未提供相册 ID。
+                    self._names_by_album.clear()
                 self._release()
 
     def ensure_album_idle(self, album_id):
@@ -240,7 +263,7 @@ class Coordinator:
             self._own()
             try:
                 records = {r.file_id: r for r in self.store.list_files(album_id)}
-                if self.store.get_album(album_id) is None or set(file_ids) - records.keys():
+                if self.store.get_album_meta(album_id) is None or set(file_ids) - records.keys():
                     raise ValueError('相册不存在或包含不属于此相册的文件')
                 result, rows = EnqueueResult(), []
                 existing = {(w.album_id, w.file_id): w for w in self._items.values()}
@@ -274,11 +297,14 @@ class Coordinator:
     def retry_failed(self, album_id):
         with self._lock:
             self._ensure_open()
-            result = EnqueueResult()
+            groups = {}
             for record in self.store.list_files(album_id, status='failed'):
                 action = getattr(record, 'last_action', None) or self.store.get_meta(
                     self._action_key(album_id, record.file_id))
-                current = self.enqueue(album_id, [record.file_id], LINK if action == LINK else DOWNLOAD)
+                groups.setdefault(LINK if action == LINK else DOWNLOAD, []).append(record.file_id)
+            result = EnqueueResult()
+            for action, file_ids in groups.items():
+                current = self.enqueue(album_id, file_ids, action)
                 for key in ('added', 'already', 'replaced', 'busy', 'not_applicable'):
                     setattr(result, key, getattr(result, key) + getattr(current, key))
                 result.work_ids.extend(current.work_ids)
@@ -306,7 +332,7 @@ class Coordinator:
             self._own()
             try:
                 records = {r.file_id: r for r in self.store.list_files(album_id)}
-                if self.store.get_album(album_id) is None or wanted - records.keys():
+                if self.store.get_album_meta(album_id) is None or wanted - records.keys():
                     raise ValueError('相册不存在或包含不属于此相册的文件')
                 targets = [w for w in self._items.values()
                            if w.album_id == album_id and w.file_id in wanted]
@@ -404,6 +430,7 @@ class Coordinator:
 
     def _forget(self, album_id, file_ids=None):
         """Drop in-memory traces of records that no longer exist."""
+        self._names_by_album.pop(album_id, None)
         wanted = None if file_ids is None else set(file_ids)
 
         def gone(entry):
@@ -466,6 +493,25 @@ class Coordinator:
         with self._wake:
             self._wake.notify_all()
             return self.snapshot()
+
+    def apply_runtime_config(self, config):
+        """Apply scheduler settings to the running coordinator and its existing clients."""
+        with self._wake:
+            self._ensure_open()
+            settings = {lane: limiter.validate(getattr(config, f'{lane}_concurrency'))
+                        for lane, limiter in self._lanes.items()}
+            self._own()
+            try:
+                self.store.set_meta_many({self._lanes[lane].key('setting'): str(value)
+                                          for lane, value in settings.items()})
+                self._throttle.set_interval(config.web_request_interval)
+                self._gate.set_base(config.web_cooldown)
+                for lane, value in settings.items():
+                    self._lanes[lane].set_concurrency(value, persist=False)
+                self._wake.notify_all()
+                return self.snapshot()
+            finally:
+                self._release()
 
     def snapshot(self):
         with self._lock:
@@ -622,17 +668,49 @@ class Coordinator:
                 work.state = QUEUED
                 raise
 
+    def _download_once(self, ctx, album_id, file_id):
+        from . import flows
+
+        with self._lock:
+            if self._closed or ctx.stop_event.is_set():
+                return ItemResult(INTERRUPTED)
+            if not self._names_checked and isinstance(self.store, Store):
+                # CLI 可能在两次持有进程锁之间写库。用 Store 的同一连接检测外部
+                # 提交，本进程更新下载状态时不会改变 data_version。
+                with self.store._lock:
+                    version = self.store._db.execute('PRAGMA data_version').fetchone()[0]
+                if version != self._names_data_version:
+                    self._names_by_album.clear()
+                    self._names_data_version = version
+                self._names_checked = True
+            names = self._names_by_album.get(album_id)
+            if names is None:
+                names = unique_names(ctx.store.list_files(album_id))
+                self._names_by_album[album_id] = names
+            ctx.names = names
+        return flows.download_once(ctx, album_id, file_id)
+
     def _execute(self, work, active):
         result = ItemResult(INTERRUPTED)
         fatal = False
         try:
             key = (work.lane, active['slot'])
-            client = self._clients.get(key)
+            with self._lock:
+                if active['stop'].is_set():
+                    return
+                client = self._clients.get(key)
             if client is None:
+                # The active slot belongs to this worker until it settles.
                 client = self.new_client()
-                self._clients[key] = client
-            ctx = WorkContext(self.config, self._lease, client, active['stop'],
-                              lambda e: self._handle(work, e), self._reserve_lock)
+                with self._lock:
+                    closed = self._closed
+                    if not closed:
+                        self._clients[key] = client
+                if closed:
+                    self._close_client(client)
+                    return
+            ctx = _SlotContext(self.config, self._lease, client, active['stop'],
+                               lambda e: self._handle(work, e), self._reserve_lock)
             op = self.ops.download_once if work.action == DOWNLOAD else self.ops.generate_link_once
             if not active['stop'].is_set():
                 result = op(ctx, work.album_id, work.file_id)
@@ -647,6 +725,7 @@ class Coordinator:
                                 getattr(error, 'retry_after', None))
         finally:
             with self._wake:
+                was_probing = self._gate.probe
                 try:
                     if not self._lease.closed:
                         self._settle(work, active, result)
@@ -661,6 +740,10 @@ class Coordinator:
                 finally:
                     self._active.pop(work.work_id, None)
                     self._lanes[work.lane].finished(active['slot'])
+                    if was_probing and not self._gate.probe:
+                        now = self.clock()
+                        for lane in self._lanes.values():
+                            lane.stagger(now)
                     self._release()
                     self._wake.notify_all()
 

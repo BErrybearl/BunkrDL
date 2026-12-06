@@ -3,6 +3,8 @@ import math
 import random
 import threading
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 
 def _seconds(value, default=0.0):
@@ -13,12 +15,35 @@ def _seconds(value, default=0.0):
         return default
 
 
+def parse_retry_after(value, *, clock=time.time):
+    """Return a nonnegative delay from seconds or an HTTP date."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    else:
+        return number if math.isfinite(number) and number >= 0 else None
+    if not isinstance(value, str):
+        return None
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0.0, date.timestamp() - clock())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 class RequestThrottle:
     def __init__(self, interval: float, clock=time.monotonic, sleep=time.sleep):
         self.interval = _seconds(interval)
         self.clock, self.sleep = clock, sleep
         self._lock = threading.Lock()
         self._last = None
+
+    def set_interval(self, interval):
+        with self._lock:
+            self.interval = _seconds(interval)
 
     def acquire(self, stop_event=None) -> bool:
         while True:
@@ -65,6 +90,10 @@ class RateLimitGate:
         self.until = 0.0
         self.streak = 0
         self.probe = False
+
+    def set_base(self, base):
+        with self._lock:
+            self.base = _seconds(base)
 
     def load(self):
         with self._lock:
@@ -211,10 +240,11 @@ class LaneLimiter:
             except (ValueError, TypeError):
                 pass
 
-    def set_concurrency(self, value):
+    def set_concurrency(self, value, *, persist=True):
         value = self.validate(value)
         with self._lock:
-            self.store.set_meta(self.key('setting'), str(value))
+            if persist:
+                self.store.set_meta(self.key('setting'), str(value))
             self.setting = value
 
     def snapshot(self):
@@ -260,6 +290,7 @@ class LaneLimiter:
             for slot in range(self.maximum):
                 self.ready_at[slot] = cursor
                 cursor += self.rng.uniform(self.gap_min, self.gap_max)
+            self._restricted = False
             return list(self.ready_at)
 
     def finished(self, slot):

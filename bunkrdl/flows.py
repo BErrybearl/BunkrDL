@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .models import ExportResult, QueueResult, ReconcileResult
+from .models import Album, ExportResult, QueueResult, ReconcileResult
 from .names import safe_name
 from .store import file_record
 from .worktypes import WorkContext, ItemResult, OK, FAILED, INTERRUPTED
@@ -258,7 +258,7 @@ def album_dest(config, album, store=None) -> str:
     return str(destination)
 
 
-def download_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
+def download_once(ctx: WorkContext, album_id, file_id, *, names=None) -> ItemResult:
     """Run one download attempt; a transient network error gets one retry here.
 
     Rate limits are handled by the scheduler's lane cooldown, and challenges or
@@ -269,6 +269,8 @@ def download_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
     from .messages import describe_error, error_context, error_kind
     from .models import BunkrError, ChallengeRequired
 
+    if names is None:
+        names = getattr(ctx, 'names', None)
     record = file_record(ctx.store, album_id, file_id)
     if record is None:
         return ItemResult(FAILED, error_kind='not_found', message=describe_error('not_found'))
@@ -282,18 +284,24 @@ def download_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
         if record is None:
             return ItemResult(FAILED, error_kind='not_found', message=describe_error('not_found'))
         try:
-            destination = ctx.dest_dir
+            get_dest = getattr(ctx.store, 'get_album_dest', None)
+            destination = ctx.dest_dir or (get_dest(album_id) if get_dest is not None else None)
             if not destination:
-                album = ctx.store.get_album(album_id)
-                if album is None:
-                    raise BunkrError('相册不存在')
                 with ctx.reserve_lock:
+                    get_meta = getattr(ctx.store, 'get_album_meta', None)
+                    if get_meta is None:
+                        album = ctx.store.get_album(album_id)
+                    else:
+                        meta = get_meta(album_id)
+                        album = Album(album_id, meta['title'], meta['url']) if meta else None
+                    if album is None:
+                        raise BunkrError('相册不存在')
                     destination = album_dest(ctx.config, album, ctx.store)
             # Old generated links must never be reused for a new download attempt.
             ctx.store.update_file(album_id, file_id, link_url=None, link_expires=None)
             download_file(ctx.client, ctx.store, record, destination, ctx.config,
                           on_event=ctx.on_event, stop_event=ctx.stop_event,
-                          reserve_lock=ctx.reserve_lock)
+                          reserve_lock=ctx.reserve_lock, names=names)
             return ItemResult(OK)
         except DownloadStopped:
             ctx.store.update_file(album_id, file_id, status='pending', last_error=None)

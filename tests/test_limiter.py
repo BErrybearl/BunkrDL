@@ -10,7 +10,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 
-from bunkrdl.limiter import LaneLimiter, RateLimitGate, RequestThrottle
+from bunkrdl.limiter import LaneLimiter, RateLimitGate, RequestThrottle, parse_retry_after
 
 
 class Clock:
@@ -62,6 +62,19 @@ class LimiterTests(unittest.TestCase):
             thread.join(2)
             self.assertFalse(thread.is_alive())
         self.assertGreaterEqual(self.clock() + 1e-8, 102.2)
+
+    def test_retry_after_accepts_seconds_and_uses_utc_for_dates_without_a_zone(self):
+        for value, expected in (
+            (' 0.5 ', 0.5), ('0', 0), ('-1', None), ('inf', None), ('nan', None),
+            (None, None), ('', None), ('bad', None),
+            ('Thu, 01 Jan 1970 00:02:00 GMT', 20),
+            ('Thu, 01 Jan 1970 00:02:00', 20),
+            ('Thu, 01 Jan 1970 00:02:00 -0000', 20),
+            ('Thu, 01 Jan 1970 08:02:00 +0800', 20),
+            ('Thu, 01 Jan 1970 00:01:00 GMT', 0),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(parse_retry_after(value, clock=self.clock), expected)
 
     def gate(self, base=120, cap=900):
         return RateLimitGate(base, self.store, cap=cap, clock=self.clock)
