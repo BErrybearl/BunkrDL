@@ -217,6 +217,20 @@ class StaticAssetTests(unittest.TestCase):
                            "matching-bar", "page-size", "album-refresh"):
             self.assertIn('id="' + element_id + '"', html, element_id)
 
+    def test_要求严格正数的输入框下限为正数(self):
+        """后端 config.py 对这几个字段要求 0 < value，前端 min 不能是 0。"""
+        html = INDEX.read_text(encoding="utf-8")
+        fields = (("set-request-interval", "0.1"), ("set-cooldown", "1"),
+                  ("set-api-timeout", "1"), ("set-read-timeout", "1"))
+        for field_id, step in fields:
+            match = re.search(r'<input id="' + field_id + r'"[^>]*>', html)
+            self.assertIsNotNone(match, field_id)
+            tag = match.group(0)
+            self.assertIn('step="' + step + '"', tag, tag)
+            min_match = re.search(r'min="([0-9.]+)"', tag)
+            self.assertIsNotNone(min_match, field_id + " 缺少正数 min")
+            self.assertGreater(float(min_match.group(1)), 0, tag)
+
     def test_frontend_has_no_inline_html_injection(self):
         app = APP.read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", app)
@@ -423,6 +437,99 @@ assert.equal(document.getElementById('settings-drawer').hidden, true);
 
 document.getElementById('set-image-concurrency').value = '9';
 assert.throws(() => UI.collectSettings(), /1–6/);
+""")
+
+    def test_冷却进度条按本轮起点推进并在结束时清理(self):
+        run_checks(r"""
+const realNow = Date.now;
+let clock = 1700000000000;
+Date.now = () => clock;
+const snap = until => ({ lanes: {
+  image: { setting: 2, effective: 2, cooldown_until: until },
+  video: { setting: 1, effective: 1, cooldown_until: 0 }
+} });
+const bar = document.getElementById('cooldown-bar');
+try {
+  UI.renderCooldown(snap(1700000100));
+  assert.equal(bar.hidden, false, '冷却中应显示进度条');
+  assert.equal(S.cooldownUntil.image, 1700000100);
+  assert.equal(S.cooldownStart.image, 1700000000, '起点应为本轮首次观察到的时刻');
+  assert.equal(bar.value, 0, '冷却刚开始时进度为 0%');
+
+  // 一秒后轮询：冷却窗口未变，起点不得被重置。
+  clock += 1000;
+  UI.renderCooldown(snap(1700000100));
+  assert.equal(S.cooldownStart.image, 1700000000, '轮询刷新不得重置起点');
+  assert.equal(bar.value, 1, '进度条应随时间推进：' + bar.value);
+
+  clock += 49000;
+  UI.renderCooldown(snap(1700000100));
+  assert.equal(bar.value, 50, '冷却过半时进度应为 50%：' + bar.value);
+
+  // 新的冷却窗口才换起点。
+  UI.renderCooldown(snap(1700000200));
+  assert.equal(S.cooldownUntil.image, 1700000200);
+  assert.equal(S.cooldownStart.image, 1700000050, '新窗口才记录新起点');
+  assert.equal(bar.value, 0);
+
+  clock = 1700000201000;
+  UI.renderCooldown(snap(1700000200));
+  assert.equal(bar.hidden, true, '冷却结束应隐藏进度条');
+  assert.equal(S.cooldownUntil.image, 0, '冷却结束应清理 until');
+  assert.equal(S.cooldownStart.image, 0, '冷却结束应清理起点');
+} finally {
+  Date.now = realNow;
+}
+""")
+
+    def test_剩余分钟先除六十再向上取整(self):
+        run_checks(r"""
+const realNow = Date.now;
+let clock = 1700000000000;
+Date.now = () => clock;
+const nowSec = () => clock / 1000;
+try {
+  assert.equal(UI.remainMinutes({ link_expires: nowSec() + 90 }), 2, '剩 90 秒应为 2 分钟');
+  assert.equal(UI.remainMinutes({ link_expires: nowSec() + 60 }), 1, '整 60 秒为 1 分钟');
+  assert.equal(UI.remainMinutes({ link_expires: nowSec() + 61 }), 2, '61 秒向上取整为 2 分钟');
+  assert.equal(UI.remainMinutes({ link_expires: nowSec() + 1 }), 1);
+  assert.equal(UI.remainMinutes({ link_expires: nowSec() - 10 }), 0, '已过期不返回负数');
+  assert.equal(UI.remainMinutes({}), 0);
+  for (const left of [0, 30, 90, 3599, 3601]) {
+    const value = UI.remainMinutes({ link_expires: nowSec() + left });
+    assert.ok(Number.isInteger(value), '分钟数不得是长小数：' + value);
+  }
+} finally {
+  Date.now = realNow;
+}
+""")
+
+    def test_设置数字字段按严格正数校验(self):
+        run_checks(r"""
+const setValue = (id, value) => { document.getElementById(id).value = value; };
+setValue('set-download-root', 'D:/下载');
+setValue('set-image-concurrency', '2');
+setValue('set-video-concurrency', '1');
+setValue('set-request-interval', '0.7');
+setValue('set-cooldown', '120');
+setValue('set-api-timeout', '30');
+setValue('set-read-timeout', '30');
+setValue('set-domains', 'bunkr.cr');
+assert.equal(UI.collectSettings().web_cooldown, 120, '合法值应通过');
+assert.equal(UI.collectSettings().web_request_interval, 0.7);
+
+const fields = [
+  ['set-request-interval', '请求间隔'], ['set-cooldown', '冷却时长'],
+  ['set-api-timeout', '接口超时'], ['set-read-timeout', '读取超时']
+];
+for (const [id, label] of fields) {
+  const keep = document.getElementById(id).value;
+  document.getElementById(id).value = '0';
+  assert.throws(() => UI.collectSettings(), /须为正数/, label + ' 为 0 时应报错');
+  document.getElementById(id).value = '-1';
+  assert.throws(() => UI.collectSettings(), /须为正数/, label + ' 为负数时应报错');
+  document.getElementById(id).value = keep;
+}
 """)
 
     def test_批量导入与刷新相册(self):
