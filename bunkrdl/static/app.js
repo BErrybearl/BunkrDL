@@ -73,6 +73,7 @@
     failureUntil: 0,
     adding: false,
     folderTouched: false,
+    cooldownUntil: { image: 0, video: 0 },
     cooldownStart: { image: 0, video: 0 },
     albumKey: '',
     chipKey: ''
@@ -129,7 +130,8 @@
 
   function remainMinutes(file) {
     if (!file || !file.link_expires) return 0;
-    return Math.max(0, Math.ceil(file.link_expires - Date.now() / 1000) / 60);
+    // 先换算成分钟再向上取整，避免出现 1.5166666 分钟这类长小数。
+    return Math.max(0, Math.ceil((file.link_expires - Date.now() / 1000) / 60));
   }
 
   function validLink(file) {
@@ -416,9 +418,14 @@
       const laneData = (snap.lanes && snap.lanes[lane]) || { setting: 0, effective: 0, cooldown_until: 0 };
       const until = laneData.cooldown_until || 0;
       if (until > now) {
-        if (state.cooldownStart[lane] !== until) state.cooldownStart[lane] = now;
+        // 只在冷却窗口变化时记起点；每秒轮询都重置起点会让进度条恒为 0%。
+        if (until !== state.cooldownUntil[lane]) {
+          state.cooldownUntil[lane] = until;
+          state.cooldownStart[lane] = now;
+        }
         cooling.push({ lane, until, left: Math.ceil(until - now), total: Math.max(1, until - state.cooldownStart[lane]) });
       } else {
+        state.cooldownUntil[lane] = 0;
         state.cooldownStart[lane] = 0;
       }
     }
@@ -1320,7 +1327,8 @@
       ['read_timeout', '读取超时']
     ];
     for (const [key, label] of numbers) {
-      if (!Number.isFinite(settings[key]) || settings[key] < 0) throw new Error(label + '须为非负数字');
+      // 与后端 config._POSITIVE_NUMBERS 口径一致：必须严格大于 0。
+      if (!Number.isFinite(settings[key]) || settings[key] <= 0) throw new Error(label + '须为正数');
     }
     if (!settings.domains.length) throw new Error('请至少填写一个镜像域名');
     return settings;
@@ -1565,7 +1573,9 @@
     renderSelection: renderSelection,
     detailQuery: detailQuery,
     batchMessage: batchMessage,
-    formatBytes: formatBytes
+    formatBytes: formatBytes,
+    remainMinutes: remainMinutes,
+    renderCooldown: renderCooldown
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
