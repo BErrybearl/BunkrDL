@@ -11,13 +11,14 @@ import socketserver
 import threading
 import time
 import webbrowser
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import messages
-from .config import EDITABLE_CONFIG_KEYS, config_path, save_config_overrides
+from .config import (EDITABLE_CONFIG_KEYS, _validate_overrides, config_path,
+                     load_config, save_config_overrides)
 from .models import Album, BunkrError, ChallengeRequired, JobBusy, RateLimited, STATUSES
 from .names import unique_names
 from .worktypes import Busy
@@ -25,7 +26,7 @@ from .worktypes import Busy
 _BODY_LIMIT = 524288
 _LINK_PATH = re.compile(r"/(a|f|v|i|d)/([A-Za-z0-9_-]+)/?")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
         "img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
 # 静态资源严格白名单：只服务这两个文件，其余 /static/... 一律 404。
 _STATIC_ROUTES = {
@@ -407,9 +408,38 @@ def make_server(config, store=None, host=None, port=None):
             values = self.headers.get_all("Host", [])
             if len(values) != 1 or not re.fullmatch(
                     r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", values[0], re.I):
+                self.close_connection = True
                 self.send_data(403, {"error": "只接受本机 Host 请求"})
                 return False
             return True
+
+        def safe_request(self):
+            if not self.safe_host():
+                return False
+            try:
+                path = unquote(urlsplit(self.path).path)
+            except ValueError as exc:
+                self.close_connection = True
+                self.fail(exc)
+                return False
+            if not path.startswith("/api/"):
+                return True
+            origins = self.headers.get_all("Origin", [])
+            fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+            allowed = {f"http://{host}:{server.server_port}" for host in ("127.0.0.1", "localhost")}
+            if (any(value.strip().lower() == "cross-site" for value in fetch_sites)
+                    or (origins and (len(origins) != 1 or origins[0] not in allowed))):
+                self.close_connection = True
+                self.send_data(403, {"error": "只接受本机同源 API 请求"})
+                return False
+            return True
+
+        def parse_request(self):
+            return super().parse_request() and self.safe_request()
+
+        def handle_expect_100(self):
+            # 在允许客户端发送正文前校验请求头。
+            return self.safe_request() and super().handle_expect_100()
 
         def fail(self, exc):
             if getattr(exc, "winerror", None) == 1909:
@@ -496,8 +526,6 @@ def make_server(config, store=None, host=None, port=None):
                     server.leave()
 
         def do_GET(self):
-            if not self.safe_host():
-                return
             try:
                 parts = urlsplit(self.path)
                 path = unquote(parts.path)
@@ -665,6 +693,9 @@ def make_server(config, store=None, host=None, port=None):
 
         def do_POST(self):
             try:
+                if self.headers.get("Transfer-Encoding"):
+                    self.close_connection = True
+                    raise ValueError("不支持分块请求正文")
                 lengths = self.headers.get_all("Content-Length", [])
                 if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
                     # 正文长度不明时无法安全复用连接。
@@ -677,16 +708,7 @@ def make_server(config, store=None, host=None, port=None):
                     self.send_data(413, {"error": "请求正文过大"})
                     self.drain_body(length)
                     return
-                # Drain before rejecting Host or media type; never retain large bodies.
                 chunks = self.read_body(length)
-                if not self.safe_host():
-                    return
-                if self.headers.get("Transfer-Encoding"):
-                    self.close_connection = True
-                    raise ValueError("不支持分块请求正文")
-                if length > _BODY_LIMIT:
-                    self.send_data(413, {"error": "请求正文过大"})
-                    return
                 if self.headers.get_content_type() != "application/json":
                     self.send_data(415, {"error": "请求须使用 application/json"})
                     return
@@ -755,8 +777,7 @@ def make_server(config, store=None, host=None, port=None):
                     errors.append({"url": value, "error": _error_text(exc)})
             self.send_data(200, {"added": added, "errors": errors, "stopped_reason": stopped})
 
-        def refresh_route(self, ident):
-            album = store.get_album(ident)
+        def refresh_route(self, ident, url):
             remaining = coordinator.cooldown_remaining()
             if remaining:
                 raise _CoolingDown(max(1, math.ceil(remaining)))
@@ -765,7 +786,7 @@ def make_server(config, store=None, host=None, port=None):
                 # Network parsing runs outside the scheduler lock.
                 client = coordinator.new_client()
                 try:
-                    return client.get_album(album.url)
+                    return client.get_album(url)
                 finally:
                     client.session.close()
 
@@ -777,7 +798,7 @@ def make_server(config, store=None, host=None, port=None):
             except RateLimited as exc:
                 self.report_rate_limit(exc)
                 return
-            fresh = Album(ident, fresh.title, fresh.url or album.url, fresh.files)
+            fresh = Album(ident, fresh.title, fresh.url or url, fresh.files)
 
             def persist():
                 coordinator.ensure_album_idle(ident)
@@ -798,14 +819,48 @@ def make_server(config, store=None, host=None, port=None):
             payload = body.get("settings", body)
             if not isinstance(payload, dict):
                 raise ValueError("settings 须为对象")
-            updated = save_config_overrides(payload, config_path())
-            for key in EDITABLE_CONFIG_KEYS:
-                setattr(config, key, getattr(updated, key))
-            # 并发数改动立即作用到运行中的调度器。
-            for key, lane in (("image_concurrency", "image"), ("video_concurrency", "video")):
-                if key in payload:
-                    coordinator.set_concurrency(lane, getattr(config, key))
-            self.send_data(200, {"settings": settings_payload(), "message": "已保存设置"})
+            _validate_overrides(payload)
+
+            def save():
+                path = config_path()
+                saved = load_config(path)
+                values = {key: getattr(saved, key) for key in EDITABLE_CONFIG_KEYS}
+                values.update(payload)
+                _validate_overrides(values)
+                apply = getattr(coordinator, "apply_runtime_config", None)
+                lanes = coordinator.snapshot()["lanes"]
+                previous, concurrency = {}, {}
+                for lane in ("image", "video"):
+                    key = f"{lane}_concurrency"
+                    previous[key] = lanes[lane]["setting"]
+                    if key in payload or getattr(config, key) != values[key]:
+                        concurrency[lane] = values[key]
+                applied = []
+                runtime_applied = False
+                try:
+                    if callable(apply):
+                        # 保留未提交的通道在队列页面单独设置的并发数。
+                        effective = values | previous
+                        effective.update({f"{lane}_concurrency": value for lane, value in concurrency.items()})
+                        apply(replace(config, **effective))
+                        runtime_applied = True
+                    else:
+                        for lane, value in concurrency.items():
+                            coordinator.set_concurrency(lane, value)
+                            applied.append(lane)
+                    save_config_overrides(payload, path)
+                except Exception:
+                    if runtime_applied:
+                        apply(replace(config, **previous))
+                    for lane in reversed(applied):
+                        coordinator.set_concurrency(lane, previous[f"{lane}_concurrency"])
+                    raise
+                for key, value in values.items():
+                    setattr(config, key, value)
+                return {"settings": settings_payload(), "message": "已保存设置"}
+
+            # 持有调度器的写锁，串行更新配置文件和运行态。
+            self.send_data(200, coordinator.mutate(save))
 
         def shutdown_route(self):
             # 关闭时不再保留本次连接，响应头直接声明 close。
@@ -887,11 +942,12 @@ def make_server(config, store=None, host=None, port=None):
             match = re.fullmatch(r"/api/albums/([A-Za-z0-9_-]+)/(purge|files/delete|refresh)", path)
             if match:
                 ident, op = match.groups()
-                if store.get_album(ident) is None:
+                meta = store.get_album_meta(ident)
+                if meta is None:
                     self.send_data(404, {"error": "相册不存在"})
                     return
                 if op == "refresh":
-                    self.refresh_route(ident)
+                    self.refresh_route(ident, meta["url"])
                     return
                 if op == "purge":
                     deleted = coordinator.purge_album(ident)
@@ -905,7 +961,7 @@ def make_server(config, store=None, host=None, port=None):
                 self.send_data(404, {"error": "地址不存在"})
                 return
             ident, op = match.groups()
-            album = store.get_album(ident)
+            album = store.get_album(ident) if op == "open-folder" else store.get_album_meta(ident)
             if album is None:
                 self.send_data(404, {"error": "相册不存在"})
                 return
