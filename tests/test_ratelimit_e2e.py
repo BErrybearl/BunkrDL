@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from bunkrdl import flows, requestlog
 from bunkrdl.config import Config
+from bunkrdl.guard import JobLock
 from bunkrdl.jobqueue import RATE_LIMIT_PAUSE, Coordinator
 from bunkrdl.limiter import RateLimitGate
 from bunkrdl.resolver import BunkrClient
@@ -50,6 +51,7 @@ FILES = [
     {'id': '7', 'name': '照片七.jpg', 'slug': 'slug-7', 'data': _image('seven')},
     {'id': '8', 'name': '照片八.jpg', 'slug': 'slug-8', 'data': _image('eight')},
     {'id': '9', 'name': '照片九.jpg', 'slug': 'slug-9', 'data': _image('nine')},
+    {'id': '10', 'name': '视频十.mp4', 'slug': 'slug-10', 'data': _video('ten')},
 ]
 
 # One sanitized web.log line: ISO time, stage, method, host, status|error,
@@ -351,7 +353,8 @@ class RateLimitE2ETests(unittest.TestCase):
     # 1. A 429 body stops every lane, then exactly one probe, then full concurrency.
     def test_429_cools_every_lane_then_probes_once_and_restores_concurrency(self):
         config = self.make_config(web_cooldown=0.2, ratelimit_cooldown_max=1.0,
-                                  image_concurrency=2, video_concurrency=1)
+                                  image_concurrency=2, video_concurrency=2,
+                                  video_gap_min=0.25, video_gap_max=0.25)
         coordinator = self.make_coordinator(config)
         self.sim.plan['1'] = [('429', '0.5')]
         self.assertEqual(coordinator.enqueue('demo', ['1'], 'download').added, 1)
@@ -376,9 +379,9 @@ class RateLimitE2ETests(unittest.TestCase):
         # Enqueue more work on both lanes while cooling; that makes no request.
         before = self.sim.count()
         self.assertEqual(coordinator.enqueue('demo', ['2', '3', '4'], 'download').added, 3)
-        self.assertEqual(coordinator.enqueue('demo', ['5'], 'download').added, 1)
+        self.assertEqual(coordinator.enqueue('demo', ['5', '10'], 'download').added, 2)
         self.assertEqual(self.sim.count(), before, '入队本身不发请求')
-        self.assertEqual(coordinator.snapshot()['queued'], 4)
+        self.assertEqual(coordinator.snapshot()['queued'], 5)
         probe_gate = self.sim.hold()
 
         # Cooldown expires: the whole window carried no request at all.
@@ -399,25 +402,85 @@ class RateLimitE2ETests(unittest.TestCase):
         # Probe succeeded: streak cleared, configured concurrency is back.
         concurrency_gate = self.sim.hold()
         probe_gate.set()
-        self.wait(lambda: self.sim.inflight == 3, 4, '恢复并发的三个请求')
+        self.wait(lambda: self.sim.inflight == 4, 4, '恢复并发的四个请求')
         snapshot = coordinator.snapshot()
         self.assertEqual(snapshot['lanes']['image']['effective'], 2)
-        self.assertEqual(snapshot['lanes']['video']['effective'], 1)
+        self.assertEqual(snapshot['lanes']['video']['effective'], 2)
         self.assertEqual(sorted(item['file_id'] for item in snapshot['active']),
-                         ['3', '4', '5'])
+                         ['10', '3', '4', '5'])
+        video_starts = [event['time'] for event in coordinator.events()['events']
+                        if event['type'] == 'started' and event['file_id'] in ('5', '10')]
+        self.assertEqual(len(video_starts), 2)
+        self.assertGreaterEqual(video_starts[1] - video_starts[0], 0.20)
         self.assertEqual(self.store.get_meta(RateLimitGate.STREAK), '0')
         self.sim.gate = None
         concurrency_gate.set()
 
         self.wait(lambda: coordinator.snapshot()['queued'] == 0
                   and not coordinator.snapshot()['active'], 8, '队列清空')
-        self.assertEqual(self.sim.peak, 3, '并发不得超过配置的 2+1')
+        self.assertEqual(self.sim.peak, 4, '并发不得超过配置的 2+2')
         statuses = self.statuses()
         self.assertEqual(statuses['1'], 'failed')
-        for ident in ('2', '3', '4', '5'):
+        for ident in ('2', '3', '4', '5', '10'):
             self.assertEqual(statuses[ident], 'done')
         failure = next(r for r in self.store.list_files('demo') if r.file_id == '1')
         self.assertIn('限速', failure.last_error)
+
+    def test_bound_destination_and_cached_names_are_reused_across_serial_downloads(self):
+        config = self.make_config(image_concurrency=1, image_gap=0.05)
+        coordinator = self.make_coordinator(config)
+        bound = self.root / 'bound'
+        self.store.set_album_dest('demo', str(bound))
+        coordinator.pause_all()
+        self.assertEqual(coordinator.enqueue('demo', ['1', '2', '3'], 'download').added, 3)
+
+        list_files = self.store.list_files
+
+        def scan(*args, **kwargs):
+            self.assertFalse(coordinator._reserve_lock.locked())
+            return list_files(*args, **kwargs)
+
+        with (patch.object(self.store, 'list_files', side_effect=scan) as scans,
+              patch.object(self.store, 'get_album_meta', side_effect=AssertionError('destination is bound')),
+              patch.object(self.store, 'get_album', side_effect=AssertionError('unexpected album load'))):
+            coordinator.resume_all()
+            self.wait_idle(coordinator)
+            scans.assert_called_once_with('demo')
+        for ident in ('1', '2', '3'):
+            record = self.store.get_file('demo', ident)
+            self.assertEqual(record.status, 'done')
+            self.assertEqual(Path(record.local_path).parent, bound)
+
+        # 模拟调度器释放进程锁后由 CLI 的另一个连接刷新相册。
+        with JobLock(config.state_db):
+            external = Store(config.state_db)
+            try:
+                album = external.get_album('demo')
+                next(file for file in album.files if file.file_id == '4').name = '更新.jpg'
+                external.upsert_album(album)
+            finally:
+                external.close()
+        self.assertEqual(coordinator.enqueue('demo', ['4'], 'download').added, 1)
+        self.wait_idle(coordinator)
+        self.assertEqual((bound / '更新.jpg').read_bytes(), self.sim.by_id['4']['data'])
+
+        def refresh():
+            coordinator.ensure_album_idle('demo')
+            album = self.store.get_album('demo')
+            for file in album.files:
+                if file.file_id in ('6', '7', '8'):
+                    file.name = '刷新.jpg'
+            self.store.upsert_album_diff(album)
+
+        coordinator.mutate(refresh)
+        self.assertEqual(coordinator.enqueue('demo', ['8'], 'download').added, 1)
+        self.wait_idle(coordinator)
+        self.assertEqual((bound / '刷新 (3).jpg').read_bytes(), self.sim.by_id['8']['data'])
+
+        self.assertEqual(coordinator.purge_files('demo', file_ids=['6']), 1)
+        self.assertEqual(coordinator.enqueue('demo', ['7'], 'download').added, 1)
+        self.wait_idle(coordinator)
+        self.assertEqual((bound / '刷新.jpg').read_bytes(), self.sim.by_id['7']['data'])
 
     # 2. Exponential backoff with a cap, pause after 4, continue probes again.
     def test_backoff_grows_caps_pauses_and_continue_probes_again(self):

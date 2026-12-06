@@ -4,16 +4,15 @@ from __future__ import annotations
 import base64
 import html
 import json
-import math
 import re
 import threading
 import time
-from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 
+from .limiter import parse_retry_after
 from .models import (Album, AlbumFile, BunkrError, ChallengeRequired,
                      Maintenance, NotFound, RateLimited, ResolvedLink, TransientError, kind_of)
 from .requestlog import (STAGE_PAGE, STAGE_RESOLVE, STAGE_SIGN, log_request,
@@ -134,20 +133,6 @@ class BunkrClient:
         """The shared request gate, also used by the file-body download."""
         return self._throttle
 
-    def _retry_after(self, value):
-        if value is None:
-            return None
-        try:
-            number = float(value)
-            if not math.isfinite(number) or number < 0:
-                return None
-            return number
-        except (TypeError, ValueError):
-            try:
-                return max(0.0, parsedate_to_datetime(value).timestamp() - self._wall_clock())
-            except (TypeError, ValueError, OverflowError):
-                return None
-
     def _request(self, method, url, stage=None, **kwargs):
         headers = {"User-Agent": self.config.user_agent, **kwargs.pop("headers", {})}
         for _ in range(9):
@@ -186,7 +171,7 @@ class BunkrClient:
                 raise
             if status in (429, 503):
                 raw_retry = response.headers.get("Retry-After")
-                retry = self._retry_after(raw_retry)
+                retry = parse_retry_after(raw_retry, clock=self._wall_clock)
                 response.close()
                 detail = "：文件服务器正在维护" if _maintenance(url) or "maintenance" in body.lower() else ""
                 error = RateLimited(f"HTTP {status}{detail}", retry_after=retry)
