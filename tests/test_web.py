@@ -48,6 +48,10 @@ class FakeStore:
     def get_album(self, ident):
         return self.albums.get(ident)
 
+    def get_album_meta(self, ident):
+        album = self.albums.get(ident)
+        return {'album_id': ident, 'title': album.title, 'url': album.url} if album else None
+
     def list_files(self, ident):
         return [r for r in self.records if r.album_id == ident]
 
@@ -266,6 +270,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request('/api/albums', {'url': 'not a link'})[0], 400)
 
     def test_enqueue_and_retry_forward_actions_and_result(self):
+        self.store.get_album = Mock(side_effect=AssertionError('不应加载整个相册'))
         status, data = self.request('/api/albums/abc/enqueue', {'file_ids': ['1', '1', '2'], 'action': 'link'})
         self.assertEqual(status, 200)
         self.assertEqual(data, dict(added=2, already=1, replaced=1, busy=1, not_applicable=1, work_ids=[7, 8]))
@@ -443,17 +448,42 @@ class WebTests(unittest.TestCase):
         for path in ('/unknown', '/api/albums/missing', '/api/albums/missing/skip', '/api/albums/abc/unknown'):
             self.assertEqual(self.request(path, {} if path.endswith(('skip', 'unknown')) else None)[0], 404)
 
-    def test_post_drains_before_rejection(self):
-        for headers in (b'Host: evil\r\nContent-Type: application/json',
-                        b'Host: localhost\r\nContent-Type: text/plain'):
-            with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2) as conn:
-                conn.sendall(b'POST /api/queue/pause HTTP/1.0\r\n'+headers+b'\r\nContent-Length: 2\r\n\r\n{')
-                conn.settimeout(.05)
-                with self.assertRaises(socket.timeout):
-                    conn.recv(1)
-                conn.sendall(b'}')
-                conn.settimeout(2)
-                self.assertRegex(conn.recv(1024), b'HTTP/1.1 (403|415)')
+    def test_api_checks_origin_and_fetch_site(self):
+        port = self.server.server_port
+        for headers in ({'Origin': 'https://evil.example'}, {'Origin': 'null'},
+                        {'Origin': f'http://localhost:{port + 1}'},
+                        {'Sec-Fetch-Site': 'cross-site', 'Origin': f'http://localhost:{port}'}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request('/api/%73tate', headers=headers)[0], 403)
+                self.assertEqual(self.request('/api/queue/pause', {}, headers=headers)[0], 403)
+        self.assertFalse(self.q.data['paused'])
+        for host in ('127.0.0.1', 'localhost'):
+            headers = {'Origin': f'http://{host}:{port}', 'Sec-Fetch-Site': 'same-origin'}
+            self.assertEqual(self.request('/api/state', headers=headers)[0], 200)
+            self.assertEqual(self.request('/api/queue/pause', {}, headers=headers)[0], 200)
+
+    def test_post_rejects_unsafe_headers_before_reading_body(self):
+        for headers in (b'Host: evil',
+                        b'Host: localhost\r\nOrigin: https://evil.example',
+                        b'Host: localhost\r\nSec-Fetch-Site: cross-site\r\nExpect: 100-continue'):
+            with self.subTest(headers=headers), socket.create_connection(
+                    ('127.0.0.1', self.server.server_port), timeout=2) as conn:
+                conn.sendall(b'POST /api/queue/pause HTTP/1.1\r\n' + headers
+                             + b'\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n')
+                with conn.makefile('rb') as response:
+                    self.assertTrue(response.readline().startswith(b'HTTP/1.1 403 '))
+                    self.assertIn(b'Connection: close\r\n', response.read())
+
+    def test_post_drains_body_before_rejecting_media_type(self):
+        with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2) as conn:
+            conn.sendall(b'POST /api/queue/pause HTTP/1.0\r\nHost: localhost\r\n'
+                         b'Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{')
+            conn.settimeout(.05)
+            with self.assertRaises(socket.timeout):
+                conn.recv(1)
+            conn.sendall(b'}')
+            conn.settimeout(2)
+            self.assertTrue(conn.recv(1024).startswith(b'HTTP/1.1 415 '))
 
     def test_duplicate_host_and_invalid_lengths(self):
         for headers in (b'Host: localhost\r\nHost: localhost\r\nContent-Length: 2',
@@ -549,6 +579,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual((status, headers['content-type']), (200, 'text/css; charset=utf-8'))
             self.assertEqual(headers['content-length'], str(len('body{margin:0}'.encode())))
             self.assertIn("default-src 'none'", headers['content-security-policy'])
+            self.assertIn("script-src 'self'; style-src 'self'", headers['content-security-policy'])
+            self.assertNotIn("'unsafe-inline'", headers['content-security-policy'])
             self.assertEqual(self.head('/static/app.js')[1]['content-type'],
                              'application/javascript; charset=utf-8')
             self.assertEqual(self.head('/')[1]['content-type'], 'text/html; charset=utf-8')
@@ -744,6 +776,73 @@ class WebTests(unittest.TestCase):
             self.assertFalse(config_file.exists())
         self.assertEqual(self.config.image_concurrency, 2)
         self.assertNotIn('concurrency', [call[0] for call in self.q.calls])
+
+    def test_settings_prefers_runtime_config_and_validates_before_applying(self):
+        config_file = Path(self.tmp.name) / 'config.toml'
+        self.q.apply_runtime_config = Mock()
+        self.q.set_concurrency = Mock()
+        updates = {'image_concurrency': 4, 'video_concurrency': 2,
+                   'web_request_interval': 1.2, 'web_cooldown': 90}
+        with patch('bunkrdl.web.config_path', return_value=config_file):
+            invalid = dict(updates, video_concurrency=0)
+            self.assertEqual(self.request('/api/settings', {'settings': invalid})[0], 400)
+            self.q.apply_runtime_config.assert_not_called()
+            self.assertFalse(config_file.exists())
+            status, data = self.request('/api/settings', {'settings': updates})
+        self.assertEqual(status, 200)
+        self.q.apply_runtime_config.assert_called_once()
+        self.q.set_concurrency.assert_not_called()
+        applied = self.q.apply_runtime_config.call_args.args[0]
+        loaded = load_config(config_file)
+        for key, value in updates.items():
+            self.assertEqual(data['settings'][key], value)
+            for config in (applied, loaded, self.config):
+                self.assertEqual(getattr(config, key), value)
+
+    def test_settings_busy_keeps_existing_file_and_config(self):
+        config_file = Path(self.tmp.name) / 'config.toml'
+        original = 'image_concurrency = 2\n'
+        config_file.write_text(original, encoding='utf-8')
+        initial = self.q.snapshot()
+        self.q.apply_runtime_config = Mock(side_effect=JobBusy('忙'))
+        with patch('bunkrdl.web.config_path', return_value=config_file):
+            self.assertEqual(self.request('/api/settings', {'image_concurrency': 4})[0], 409)
+        self.assertEqual(config_file.read_text(encoding='utf-8'), original)
+        self.assertEqual(self.config.image_concurrency, 2)
+        self.assertEqual(self.q.snapshot(), initial)
+
+    def test_settings_restores_runtime_if_config_write_fails(self):
+        config_file = Path(self.tmp.name) / 'config.toml'
+        self.q.apply_runtime_config = Mock()
+        with (patch('bunkrdl.web.config_path', return_value=config_file),
+              patch('bunkrdl.web.save_config_overrides', side_effect=OSError('写入失败'))):
+            status, _ = self.request('/api/settings', {'image_concurrency': 5,
+                                                       'web_request_interval': 1.2})
+        self.assertEqual(status, 500)
+        changed, restored = [call.args[0] for call in self.q.apply_runtime_config.call_args_list]
+        self.assertEqual((changed.image_concurrency, changed.web_request_interval), (5, 1.2))
+        self.assertEqual(restored.image_concurrency, self.q.data['lanes']['image']['setting'])
+        self.assertEqual(restored.web_request_interval, self.config.web_request_interval)
+        self.assertEqual(self.config.image_concurrency, 2)
+        self.assertFalse(config_file.exists())
+
+    def test_settings_rolls_back_legacy_lane_when_second_update_fails(self):
+        config_file = Path(self.tmp.name) / 'config.toml'
+        set_concurrency = self.q.set_concurrency
+
+        def set_lane(lane, value):
+            if lane == 'video':
+                raise JobBusy('忙')
+            return set_concurrency(lane, value)
+
+        self.q.set_concurrency = set_lane
+        self.q.data['lanes']['image']['setting'] = 3
+        with patch('bunkrdl.web.config_path', return_value=config_file):
+            self.assertEqual(self.request('/api/settings', {'image_concurrency': 4,
+                                                            'video_concurrency': 2})[0], 409)
+        self.assertFalse(config_file.exists())
+        self.assertEqual(self.config.image_concurrency, 2)
+        self.assertEqual(self.q.data['lanes']['image']['setting'], 3)
 
     def test_shutdown_endpoint_pauses_and_stops_the_server(self):
         status, data = self.request('/api/server/shutdown', {})
