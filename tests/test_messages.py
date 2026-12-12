@@ -190,6 +190,18 @@ class WordingTests(unittest.TestCase):
         self.assertEqual(describe_error('transient', 'Connection broken: protocol error'),
                          '网络不稳定，稍后重试')
 
+    def test_gateway_5xx_reads_as_a_temporary_server_error(self):
+        from bunkrdl.requestlog import tag_error
+        error = TransientError('HTTP 502')
+        tag_error(error, '文件体', SECRET_URL)
+        kind = error_kind(error)
+        self.assertEqual(kind, 'transient')
+        message = describe_error(kind, 'HTTP 502', **error_context(error))
+        self.assertEqual(message, '服务器临时错误（502），稍后重试· 阶段：文件体 · 主机 mlk-b.cdn.cr')
+        self.assertNotIn('SECRET', message)
+        self.assertEqual(describe_error('transient', 'HTTP 520'),
+                         '服务器临时错误（520），稍后重试')
+
     def test_non_transient_wording_is_unchanged(self):
         self.assertEqual(describe_error('other', '文件写入失败'), '下载失败：文件写入失败')
         self.assertEqual(describe_error('size_mismatch'), '文件不完整，稍后重试')

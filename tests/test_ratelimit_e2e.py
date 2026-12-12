@@ -550,13 +550,15 @@ class RateLimitE2ETests(unittest.TestCase):
         self.assertEqual(statuses['8'], 'done')
         self.assertEqual(statuses['9'], 'done')
 
-    # 3. One parse timeout is retried once; two are a failure with stage and host.
-    def test_parse_timeout_retries_once_then_reports_stage_and_host(self):
+    # 3. One parse timeout is retried with progressive backoff; three are a
+    # failure with stage and host.
+    def test_parse_timeout_retries_then_reports_stage_and_host(self):
         config = self.make_config(api_timeout=0.4, read_timeout=3.0)
         coordinator = self.make_coordinator(config)
-        # The in-place retry really waits TRANSIENT_RETRY_DELAY (5 s); shorten it
-        # so the scenario still runs in seconds. No source file is changed.
-        with patch.object(flows, 'TRANSIENT_RETRY_DELAY', 0.25):
+        # The in-place retries really wait TRANSIENT_RETRY_DELAYS (3 s, 8 s);
+        # shorten both so the scenario still runs in seconds. No source file is
+        # changed.
+        with patch.object(flows, 'TRANSIENT_RETRY_DELAYS', (0.25, 0.25)):
             self.sim.api_plan = [0.9]
             self.assertEqual(coordinator.enqueue('demo', ['1'], 'download').added, 1)
             # The retried attempt briefly writes status=failed itself, so wait for
@@ -568,13 +570,13 @@ class RateLimitE2ETests(unittest.TestCase):
             self.assertEqual(self.sim.api_calls(), 2, '一次超时后自动重试一次')
             self.assertTrue((self.root / 'dl').is_dir())
 
-            # Two timeouts in a row are a real failure, with stage and host.
+            # Three timeouts in a row are a real failure, with stage and host.
             self.sim.api_delay = 0.9
             self.assertEqual(coordinator.enqueue('demo', ['2'], 'download').added, 1)
             self.wait_idle(coordinator)
             record = next(r for r in self.store.list_files('demo') if r.file_id == '2')
             self.assertEqual(record.status, 'failed')
-            self.assertEqual(self.sim.api_calls(), 4, '连续两次超时后不再重试')
+            self.assertEqual(self.sim.api_calls(), 5, '连续三次超时后不再重试')
             self.assertIn('阶段：解析', record.last_error)
             self.assertIn('主机 ' + self.sim.host, record.last_error)
             self.assertIn('连接超时', record.last_error)

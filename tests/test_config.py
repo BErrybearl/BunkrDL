@@ -48,12 +48,20 @@ class ConfigOverridesTests(unittest.TestCase):
         self.path = self.home / "config.toml"
         self.enterContext(patch.dict(os.environ, {"BUNKRDL_HOME": str(self.home)}))
 
+    def test_defaults_relax_slow_reads_and_keep_the_failure_threshold(self):
+        from bunkrdl.config import Config
+        config = Config()
+        self.assertEqual((config.api_timeout, config.read_timeout), (30.0, 60.0))
+        self.assertEqual(config.fail_pause_after, 3)
+        self.assertIn("fail_pause_after", EDITABLE_CONFIG_KEYS)
+
     def test_config_path_and_save_all_editable_keys(self):
         self.assertEqual(config_path(), self.path)
         self.assertEqual(config_path("custom.toml"), Path("custom.toml"))
         updates = {
             "download_root": str(self.home / '下载 "引号"') + "\\",
             "image_concurrency": 6, "video_concurrency": 3, "web_port": 65535,
+            "fail_pause_after": 7,
             "web_request_interval": 0.25, "web_cooldown": 15,
             "domains": ["example.test", "镜像.example.test"],
             "api_url": "http://api.example.test:8080/path?arg=1",
@@ -103,6 +111,8 @@ values = ["x", 1, 2.5, false]
             {"chunk_size": 32}, {"image_concurrency": 0}, {"image_concurrency": 7},
             {"image_concurrency": 2.0}, {"video_concurrency": True}, {"video_concurrency": 4},
             {"web_port": "123"}, {"web_port": 65536}, {"domains": "example.test"},
+            {"fail_pause_after": 0}, {"fail_pause_after": 21}, {"fail_pause_after": 3.0},
+            {"fail_pause_after": True},
             {"domains": []}, {"domains": [" "]}, {"domains": [False]}, {"download_root": " "},
             {"download_root": 1}, {"api_url": "ftp://example.test"}, {"api_url": "http:///api"},
             {"sign_url": "https://example.test:65536"}, {"sign_url": "https://not a host/"},

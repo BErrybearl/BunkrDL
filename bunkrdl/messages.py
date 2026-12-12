@@ -236,7 +236,11 @@ def describe_error(kind: Optional[str], detail: Optional[str] = None, *,
         elif "下载中断" in text:
             base = "下载中断（可能是网络问题，可重试）"
         else:
-            base = _ERROR_TEXT["transient"]
+            gateway = re.search(r"HTTP\s*(\d{3})", text)
+            if gateway and gateway.group(1).startswith("5"):
+                base = f"服务器临时错误（{gateway.group(1)}），稍后重试"
+            else:
+                base = _ERROR_TEXT["transient"]
     elif kind == "rate_limited":
         if "429" in text:
             base = "被网站限速（429）"

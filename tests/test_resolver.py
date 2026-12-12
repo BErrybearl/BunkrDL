@@ -363,6 +363,52 @@ class ResolverTests(unittest.TestCase):
         with self.assertRaisesRegex(BunkrError, "500"):
             self.client(response("", 500)).resolve(self.file())
 
+    def test_gateway_5xx_statuses_are_transient_and_tagged(self):
+        for status in (500, 502, 504, 520, 521, 522, 523, 524):
+            with self.subTest(status=status):
+                client = self.client(response("", status))
+                with self.assertRaises(TransientError) as caught:
+                    client.resolve(self.file())
+                self.assertEqual(str(caught.exception), f"HTTP {status}")
+                self.assertEqual((caught.exception.stage, caught.exception.host),
+                                 ("解析", "dl.bunkr.cr"))
+
+    def test_owned_session_is_closed_and_replaced_on_reset(self):
+        client = BunkrClient(Config())
+        old = client.session
+        old.close = Mock()
+        client.reset_session()
+        old.close.assert_called_once()
+        self.assertIsNot(client.session, old)
+        self.assertIsInstance(client.session, requests.Session)
+        client.session.close()
+
+    def test_external_session_is_kept_but_its_adapters_are_closed(self):
+        session, adapter = Mock(), Mock()
+        session.adapters = {"https://": adapter}
+        client = BunkrClient(Config(), session)
+        client.reset_session()
+        adapter.close.assert_called_once()
+        session.close.assert_not_called()
+        self.assertIs(client.session, session)
+
+    def test_stop_event_reaches_the_shared_throttle(self):
+        seen = []
+        stop = threading.Event()
+
+        class Throttle:
+            def acquire(self, stop_event=None):
+                seen.append(stop_event)
+                return False
+
+        session = Session()
+        client = BunkrClient(Config(), session, throttle=Throttle())
+        stop.set()
+        with self.assertRaises(TransientError):
+            client.resolve(self.file(), stop_event=stop)
+        self.assertEqual(seen, [stop])
+        self.assertEqual(session.calls, [])
+
     def test_redirect_loop_is_bounded(self):
         client = self.client(*(response("", 302, {"Location": "/a/sample"}) for _ in range(9)))
         with self.assertRaisesRegex(BunkrError, "重定向次数"):
