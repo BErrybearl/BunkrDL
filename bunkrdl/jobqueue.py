@@ -188,6 +188,15 @@ class Coordinator:
             except Exception:
                 pass
 
+    def _reset_client(self, key):
+        """Rebuild a slot's connection pool after a break, proxy switch or pause."""
+        reset = getattr(self._clients.get(key), 'reset_session', None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:
+                pass
+
     def mutate(self, fn, file_keys=()):
         with self._wake:
             self._ensure_open()
@@ -482,6 +491,15 @@ class Coordinator:
                 # After an explicit continue, start over from the smallest
                 # cooldown and let a single file test the water first.
                 self._gate.reset()
+            # A long pause or a changed proxy must not resume on a half-open
+            # TLS connection kept by a slot's old pool.
+            for client in self._clients.values():
+                reset = getattr(client, 'reset_session', None)
+                if callable(reset):
+                    try:
+                        reset()
+                    except Exception:
+                        pass
             self._emit('resumed', message='已继续')
             self._wake.notify_all()
             return self.snapshot()
@@ -506,6 +524,8 @@ class Coordinator:
                                           for lane, value in settings.items()})
                 self._throttle.set_interval(config.web_request_interval)
                 self._gate.set_base(config.web_cooldown)
+                # The consecutive-failure threshold must apply without a restart.
+                self.config.fail_pause_after = config.fail_pause_after
                 for lane, value in settings.items():
                     self._lanes[lane].set_concurrency(value, persist=False)
                 self._wake.notify_all()
@@ -800,6 +820,9 @@ class Coordinator:
                 # The site answered without throttling us, so the probe is
                 # over; rate limiting never counts towards the failure latch.
                 self._gate.failed()
+                if kind == 'transient':
+                    # The slot's pool may hold a dead TLS/proxy connection.
+                    self._reset_client((work.lane, active['slot']))
                 self._consecutive += 1
                 if kind == 'challenge':
                     self._pause('challenge', message, work)

@@ -16,7 +16,8 @@ DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
 
-_INTEGER_LIMITS = {"image_concurrency": 6, "video_concurrency": 3, "web_port": 65535}
+_INTEGER_LIMITS = {"image_concurrency": 6, "video_concurrency": 3, "web_port": 65535,
+                   "fail_pause_after": 20}
 _POSITIVE_NUMBERS = {"web_request_interval", "web_cooldown", "api_timeout", "read_timeout"}
 _ENDPOINTS = {"api_url", "sign_url"}
 EDITABLE_CONFIG_KEYS = frozenset({"download_root", "domains", *_INTEGER_LIMITS,
@@ -67,7 +68,7 @@ class Config:
     cooldown: float = 600.0
     timeout: float = 30.0         # legacy value; requests use the two below
     api_timeout: float = 30.0     # page, API and signing requests (metadata and signing)
-    read_timeout: float = 30.0    # streamed download reads
+    read_timeout: float = 60.0    # streamed download reads (slow CDN nodes)
     chunk_size: int = 1 << 16
 
     # Web scheduler (v3); the CLI keeps the serial settings above

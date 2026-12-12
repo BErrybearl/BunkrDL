@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -21,7 +22,7 @@ from .messages import (BODY_BREAK_TYPES, describe_error, error_context, error_de
                        error_kind)
 from .names import unique_names, _numbered
 from .requestlog import STAGE_BODY, log_request, tag_error
-from .resolver import check_challenge
+from .resolver import _TRANSIENT_STATUSES, check_challenge
 from .models import (BunkrError, ChallengeRequired, Maintenance, QueueResult,
                      RateLimited, TransientError)
 
@@ -34,6 +35,24 @@ DOWNLOAD_ERRORS = (BunkrError, requests.RequestException, OSError) + BODY_BREAK_
 
 # Kept as a module-level alias: tests and callers import downloader._detail.
 _detail = error_detail
+
+
+def _resolve(client, record, stop_event):
+    """Call client.resolve, passing stop_event when that client accepts it.
+
+    Simple fake clients in tests and older embedders only take the record, so
+    the optional keyword is offered only when the signature declares it.
+    """
+    resolve = client.resolve
+    if stop_event is None:
+        return resolve(record)
+    try:
+        parameters = inspect.signature(resolve).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "stop_event" in parameters:
+        return resolve(record, stop_event=stop_event)
+    return resolve(record)
 
 
 class DownloadStopped(Exception):
@@ -296,7 +315,15 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
         if stop_event is not None and stop_event.is_set():
             raise DownloadStopped()
         partial, metadata, owner = _partial_paths(target, record)
-        link = client.resolve(record)
+        try:
+            link = _resolve(client, record, stop_event)
+        except Exception as error:
+            # A declined request gate is a pause, not a failed file, so the
+            # partial stays and the scheduler reports an interruption.
+            if (stop_event is not None and stop_event.is_set()
+                    and getattr(error, 'winerror', None) != 1909):
+                raise DownloadStopped() from None
+            raise
         _update(store, record, cdn_name=link.cdn_name, link_url=link.url, link_expires=link.expires_at)
         remote_path = urlsplit(link.url).path
         validator = owner.get('etag') or owner.get('last_modified')
@@ -358,6 +385,10 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
                     # The placeholder was never written to the partial, so an
                     # earlier breakpoint is still usable for the next run.
                     raise Maintenance('服务器维护中：返回维护占位内容')
+                if response.status_code in _TRANSIENT_STATUSES:
+                    # The CDN gateway answered with a temporary error; retry the
+                    # same signed link instead of treating it as permanent.
+                    raise TransientError(f'HTTP {response.status_code}')
                 response.raise_for_status()
                 if html:
                     # A saved HTML error page must never be kept as a breakpoint.

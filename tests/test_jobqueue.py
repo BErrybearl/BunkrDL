@@ -1091,6 +1091,35 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.store.meta['web:lane:video:setting'], '1')
         self.assertEqual(self.q.set_concurrency('image', 2)['lanes']['image']['setting'], 2)
 
+    def test_apply_runtime_config_updates_fail_pause_after(self):
+        config = replace(self.config, fail_pause_after=7)
+        self.q.apply_runtime_config(config)
+        self.assertEqual(self.q.config.fail_pause_after, 7)
+
+    def test_transient_failure_and_resume_reset_connection_pools(self):
+        resets = []
+
+        def factory(throttle, fail_fast=True):
+            client = SimpleNamespace(throttle=throttle, fail_fast=fail_fast,
+                                     reset_session=lambda: resets.append('reset'))
+            self.clients.append(client)
+            return client
+
+        self.q.client_factory = factory
+        self.add(('1',))
+        self.q.start()
+        self.q.pause_all()
+        self.q.enqueue('a', ['1'], 'download')
+        self.q.resume_all()
+        self.ops.wait_calls(1)
+        resets.clear()
+        self.ops.finish('a', '1', ItemResult(FAILED, 'transient', '网络不稳定'))
+        self.idle()
+        self.assertEqual(resets, ['reset'])
+        # A pause can hide a proxy change; continuing rebuilds every slot pool.
+        self.q.resume_all()
+        self.assertEqual(resets, ['reset', 'reset'])
+
     def test_purge_album_rejects_queued_and_running_work(self):
         self.add(('1', '2'))
         self.q.start()

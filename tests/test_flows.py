@@ -437,7 +437,7 @@ class SingleDownloadTests(unittest.TestCase):
                 self.assertEqual(self.store.get('1').status, 'failed')
                 self.assertTrue(any('\u4e00' <= char <= '\u9fff' for char in result.message))
 
-    def test_transient_error_is_retried_once_after_five_seconds(self):
+    def test_transient_error_is_retried_twice_with_progressive_backoff(self):
         import requests
         from bunkrdl.models import TransientError
         for error in (requests.Timeout('超时'), TransientError('连接失败')):
@@ -445,22 +445,31 @@ class SingleDownloadTests(unittest.TestCase):
                 self.store.update_file('abc', '1', status='failed', last_error='旧错误',
                                        link_url='old', link_expires=1)
                 stop = FakeStop()
-                result, download = self.run_attempts([error, None], stop)
+                result, download = self.run_attempts([error, error, None], stop)
                 self.assertEqual(result.outcome, 'ok')
-                self.assertEqual(download.call_count, 2)
-                self.assertEqual(stop.waits, [5.0])
+                self.assertEqual(download.call_count, 3)
+                self.assertEqual(stop.waits, [3.0, 8.0])
                 self.assertIsNone(self.store.get('1').link_url)
 
-    def test_transient_error_twice_fails_with_stage_host_and_no_secret(self):
+    def test_transient_retry_resets_the_client_connection_pool(self):
+        from bunkrdl.models import TransientError
+        stop = FakeStop()
+        result, download = self.run_attempts(
+            [TransientError('连接超时'), TransientError('连接超时'), None], stop)
+        self.assertEqual(result.outcome, 'ok')
+        self.assertEqual(download.call_count, 3)
+        self.assertEqual(self.ctx.client.reset_session.call_count, 2)
+
+    def test_transient_error_thrice_fails_with_stage_host_and_no_secret(self):
         from bunkrdl.models import TransientError
         from bunkrdl.requestlog import tag_error
         error = TransientError('连接超时')
         tag_error(error, '文件体', 'https://mlk-b.cdn.cr/path/file?token={{SECRET_qp8vmn2x}}')
         stop = FakeStop()
-        result, download = self.run_attempts([error, error], stop)
+        result, download = self.run_attempts([error, error, error], stop)
         self.assertEqual((result.outcome, result.error_kind), ('failed', 'transient'))
-        self.assertEqual(download.call_count, 2)
-        self.assertEqual(stop.waits, [5.0])
+        self.assertEqual(download.call_count, 3)
+        self.assertEqual(stop.waits, [3.0, 8.0])
         message = self.store.get('1').last_error
         self.assertIn('连接超时', message)
         self.assertIn('阶段：文件体', message)
@@ -486,7 +495,7 @@ class SingleDownloadTests(unittest.TestCase):
         result, download = self.run_attempts([TransientError('连接超时')], stop)
         self.assertEqual(result.outcome, 'interrupted')
         self.assertEqual(download.call_count, 1)
-        self.assertEqual(stop.waits, [5.0])
+        self.assertEqual(stop.waits, [3.0])
         self.assertEqual(self.store.get('1').status, 'pending')
         self.assertIsNone(self.store.get('1').last_error)
         self.assertIsNone(self.store.get('1').link_url)
@@ -681,7 +690,7 @@ class RealDownloadFlowTests(unittest.TestCase):
         self.assertEqual(self.ctx.client.calls, 2)
         # Resolve and the body of each attempt went through the same gate.
         self.assertEqual(len(gates), 3)
-        self.assertEqual(self.ctx.stop_event.waits, [5.0])
+        self.assertEqual(self.ctx.stop_event.waits, [3.0])
         self.assertEqual(self.store.list_files('abc')[0].status, 'done')
 
     def broken_body_response(self, error):
@@ -700,7 +709,7 @@ class RealDownloadFlowTests(unittest.TestCase):
         response.iter_content = chunks
         return response
 
-    def test_body_break_is_retried_once_and_can_still_succeed(self):
+    def test_body_break_is_retried_twice_and_can_still_succeed(self):
         import requests
         from urllib3 import exceptions as urllib3_errors
         self.ctx.stop_event = FakeStop()
@@ -708,29 +717,29 @@ class RealDownloadFlowTests(unittest.TestCase):
             'Connection broken: %r' % urllib3_errors.IncompleteRead(1, 10))
         with patch('bunkrdl.downloader.requests.get',
                    side_effect=[self.broken_body_response(error),
+                                self.broken_body_response(error),
                                 self.response(self.payload)]) as request:
             result = flows.download_once(self.ctx, 'abc', '1')
         self.assertEqual(result.outcome, 'ok')
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(self.ctx.stop_event.waits, [5.0])
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(self.ctx.stop_event.waits, [3.0, 8.0])
         row = self.store.list_files('abc')[0]
         self.assertEqual(row.status, 'done')
         self.assertEqual(Path(row.local_path).read_bytes(), self.payload)
         self.assertFalse(list(Path(row.local_path).parent.glob('*.part')))
 
-    def test_body_break_twice_fails_as_transient_with_the_body_stage(self):
+    def test_body_break_thrice_fails_as_transient_with_the_body_stage(self):
         import requests
         from urllib3 import exceptions as urllib3_errors
         self.ctx.stop_event = FakeStop()
         error = requests.exceptions.ChunkedEncodingError(
             'Connection broken: %r' % urllib3_errors.IncompleteRead(1, 10))
         with patch('bunkrdl.downloader.requests.get',
-                   side_effect=[self.broken_body_response(error),
-                                self.broken_body_response(error)]) as request:
+                   side_effect=[self.broken_body_response(error)] * 3) as request:
             result = flows.download_once(self.ctx, 'abc', '1')
         self.assertEqual((result.outcome, result.error_kind), ('failed', 'transient'))
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(self.ctx.stop_event.waits, [5.0])
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(self.ctx.stop_event.waits, [3.0, 8.0])
         self.assertIn('下载中断', result.message)
         self.assertIn('可重试', result.message)
         self.assertIn('阶段：文件体', result.message)
@@ -738,7 +747,7 @@ class RealDownloadFlowTests(unittest.TestCase):
         row = self.store.list_files('abc')[0]
         self.assertEqual(row.status, 'failed')
         self.assertEqual(row.last_error, result.message)
-        self.assertEqual(row.attempts, 2)
+        self.assertEqual(row.attempts, 3)
         self.assertFalse(Path(row.local_path).exists())
 
 

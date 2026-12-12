@@ -56,6 +56,10 @@ _CHALLENGE_MARKERS = (
 )
 _CHALLENGE_RE = re.compile('|'.join(map(re.escape, _CHALLENGE_MARKERS)), re.IGNORECASE)
 
+# Gateway/temporary 5xx answers are retried like a network break; 429 and 503
+# keep their dedicated RateLimited handling (cooldown and Retry-After).
+_TRANSIENT_STATUSES = frozenset({500, 502, 504, 520, 521, 522, 523, 524})
+
 
 def _album_data(page):
     match = _ALBUM_FILES.search(page)
@@ -119,6 +123,7 @@ class BunkrClient:
     def __init__(self, config, session=None, *, throttle=None, fail_fast=False,
                  clock=None, sleep=None, wall_clock=None):
         self.config = config
+        self._owns_session = session is None
         self.session = session if session is not None else requests.Session()
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
@@ -133,11 +138,36 @@ class BunkrClient:
         """The shared request gate, also used by the file-body download."""
         return self._throttle
 
-    def _request(self, method, url, stage=None, **kwargs):
+    def reset_session(self):
+        """Drop the connection pool after a break or a long pause.
+
+        A timed-out or reset TLS/proxy connection can stay half-open inside the
+        pool; reusing it makes every retry fail immediately. An owned Session is
+        closed and replaced. A caller-supplied Session is kept (tests and
+        embedding code may still hold it), but its adapters are closed so no
+        stale socket survives.
+        """
+        session = self.session
+        if self._owns_session:
+            try:
+                session.close()
+            except Exception:
+                pass
+            self.session = requests.Session()
+            return
+        try:
+            for adapter in list(getattr(session, "adapters", {}).values()):
+                adapter.close()
+        except Exception:
+            pass
+
+    def _request(self, method, url, stage=None, *, stop_event=None, **kwargs):
         headers = {"User-Agent": self.config.user_agent, **kwargs.pop("headers", {})}
         for _ in range(9):
             if self._throttle is not None:
-                if self._throttle.acquire() is False:
+                admitted = (self._throttle.acquire(stop_event) if stop_event is not None
+                            else self._throttle.acquire())
+                if admitted is False:
                     raise TransientError("请求已停止")
             else:
                 with self._lock:
@@ -212,6 +242,11 @@ class BunkrClient:
                     kwargs.pop("json", None)
                 kwargs.pop("params", None)
                 continue
+            if status in _TRANSIENT_STATUSES:
+                response.close()
+                error = TransientError(f"HTTP {status}")
+                tag_error(error, stage, url)
+                raise error
             if status >= 400:
                 response.close()
                 error = BunkrError(f"服务器返回 HTTP {status}")
@@ -332,9 +367,9 @@ class BunkrClient:
         finally:
             response.close()
 
-    def _json(self, method, url, stage=None, **kwargs):
+    def _json(self, method, url, stage=None, *, stop_event=None, **kwargs):
         try:
-            response = self._request(method, url, stage=stage, **kwargs)
+            response = self._request(method, url, stage=stage, stop_event=stop_event, **kwargs)
         except requests.Timeout:
             error = TransientError("连接超时")
             tag_error(error, stage, url)
@@ -361,13 +396,13 @@ class BunkrClient:
         finally:
             response.close()
 
-    def resolve(self, file):
+    def resolve(self, file, *, stop_event=None):
         file_id = file.file_id or self.get_file(file.page_url).file_id
         referer = self.config.api_referer
         origin = urlunsplit(urlsplit(referer)._replace(path="", query="", fragment=""))
         headers = {"Referer": referer, "Origin": origin}
         data = self._json("POST", self.config.api_url, stage=STAGE_RESOLVE,
-                          json={"id": str(file_id)}, headers=headers)
+                          stop_event=stop_event, json={"id": str(file_id)}, headers=headers)
         try:
             if data.get("url"):
                 direct = data["url"]
@@ -390,6 +425,7 @@ class BunkrClient:
             tag_error(error, STAGE_RESOLVE, direct)
             raise error
         signature = self._json("GET", self.config.sign_url, stage=STAGE_SIGN,
+                               stop_event=stop_event,
                                params={"path": unquote(parts.path)}, headers=headers)
         try:
             token = signature["token"]

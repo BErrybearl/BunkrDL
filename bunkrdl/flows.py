@@ -18,8 +18,10 @@ from .worktypes import WorkContext, ItemResult, OK, FAILED, INTERRUPTED
 
 PRESETS = ("images", "videos", "unfinished", "failed")
 IMAGE_KINDS = ("image", "other")
-# A transient network error (timeout/connection) is retried once, in place.
-TRANSIENT_RETRY_DELAY = 5.0
+# A transient network error (timeout/connection) is retried twice, in place.
+# The module-level scalar stays for callers that imported it.
+TRANSIENT_RETRY_DELAY = 3.0
+TRANSIENT_RETRY_DELAYS = (3.0, 8.0)
 
 
 def _phase(on_event, phase, **fields):
@@ -258,8 +260,18 @@ def album_dest(config, album, store=None) -> str:
     return str(destination)
 
 
+def _reset_client_session(client):
+    """Drop a possibly half-open connection pool before a retry."""
+    reset = getattr(client, 'reset_session', None)
+    if callable(reset):
+        try:
+            reset()
+        except Exception:
+            pass
+
+
 def download_once(ctx: WorkContext, album_id, file_id, *, names=None) -> ItemResult:
-    """Run one download attempt; a transient network error gets one retry here.
+    """Run one download attempt; transient network errors get two retries here.
 
     Rate limits are handled by the scheduler's lane cooldown, and challenges or
     missing files are never retried. Every attempt still goes through the shared
@@ -277,7 +289,7 @@ def download_once(ctx: WorkContext, album_id, file_id, *, names=None) -> ItemRes
     if _stopped(ctx.stop_event):
         ctx.store.update_file(album_id, file_id, status='pending', last_error=None)
         return ItemResult(INTERRUPTED)
-    retried = False
+    retries = 0
     while True:
         # Refresh after a failure so attempts/status from the last try are seen.
         record = file_record(ctx.store, album_id, file_id)
@@ -313,12 +325,16 @@ def download_once(ctx: WorkContext, album_id, file_id, *, names=None) -> ItemRes
                 ctx.store.update_file(album_id, file_id, status='pending', last_error=None)
                 return ItemResult(INTERRUPTED)
             kind = error_kind(error)
-            if kind == 'transient' and not retried:
-                retried = True
+            if kind == 'transient' and retries < len(TRANSIENT_RETRY_DELAYS):
+                delay = TRANSIENT_RETRY_DELAYS[retries]
+                retries += 1
                 # Do not leave the row showing a failure while it is retried.
                 ctx.store.update_file(album_id, file_id, status='pending', last_error=None,
                                       link_url=None, link_expires=None)
-                if _wait_before_retry(ctx.stop_event, TRANSIENT_RETRY_DELAY):
+                # A timed-out TLS/proxy connection may stay half-open in the
+                # pool; drop it so the next attempt opens a fresh one.
+                _reset_client_session(ctx.client)
+                if _wait_before_retry(ctx.stop_event, delay):
                     ctx.store.update_file(album_id, file_id, status='pending', last_error=None)
                     return ItemResult(INTERRUPTED)
                 continue

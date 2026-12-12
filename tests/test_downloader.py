@@ -77,6 +77,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'<html>__cf_chl challenge-platform</html>')
             return
+        if self.path == '/gateway':
+            body = b'bad gateway'
+            self.send_response(502)
+            self.send_header('ETag', '"v1"')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ERROR_BODIES:
             body = ERROR_BODIES[self.path]
         elif self.path in ('/html', '/503-html'):
@@ -117,7 +125,7 @@ class FakeClient:
         self.errors = list(errors or [])
         self.calls = []
 
-    def resolve(self, record):
+    def resolve(self, record, stop_event=None):
         self.calls.append(record.file_id)
         if self.errors:
             error = self.errors.pop(0)
@@ -417,6 +425,36 @@ class DownloaderTests(unittest.TestCase):
                 # The body came from the redirect target, so that host is named.
                 self.assertIn('主机 cdn-mirror.test', message)
                 self.assertNotIn('主机 origin.test', message)
+
+    def test_gateway_502_is_transient_with_a_clear_message(self):
+        from bunkrdl.messages import error_kind
+        self.client.routes['0'] = '/gateway'
+        with self.assertRaises(TransientError) as caught:
+            self.single()
+        self.assertEqual(str(caught.exception), 'HTTP 502')
+        self.assertEqual(error_kind(caught.exception), 'transient')
+        self.assertEqual(self.events[-1]['error_kind'], 'transient')
+        record = self.record()
+        self.assertEqual(record.status, 'failed')
+        self.assertIn('服务器临时错误（502）', record.last_error)
+        self.assertIn('阶段：文件体', record.last_error)
+        self.assertIn('主机 127.0.0.1', record.last_error)
+
+    def test_stop_during_resolve_is_a_pause_not_a_failure(self):
+        stop = threading.Event()
+
+        class Client(FakeClient):
+            def resolve(self, record, stop_event=None):
+                self.seen = stop_event
+                stop_event.set()
+                raise TransientError('请求已停止')
+
+        self.client = Client(self.base)
+        with self.assertRaises(DownloadStopped):
+            self.single(stop_event=stop)
+        self.assertIs(self.client.seen, stop)
+        self.assertEqual(self.record().status, 'pending')
+        self.assertEqual(self.events[-1]['type'], 'stopped')
 
     def test_cdn_503_maintenance_keeps_retry_after_and_rate_limit_kind(self):
         from bunkrdl.messages import error_kind
@@ -798,7 +836,7 @@ class DownloaderTests(unittest.TestCase):
         with patch('bunkrdl.downloader.requests.get', get):
             self.single()
         self.assertEqual(seen['timeout'], (self.config.api_timeout, self.config.read_timeout))
-        self.assertEqual((self.config.api_timeout, self.config.read_timeout), (30.0, 30.0))
+        self.assertEqual((self.config.api_timeout, self.config.read_timeout), (30.0, 60.0))
 
     def test_stop_during_streaming_keeps_partial_and_reports_stopped(self):
         self.add_files(2)
