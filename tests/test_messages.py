@@ -16,7 +16,7 @@ from urllib3 import exceptions as urllib3_errors
 
 from bunkrdl.messages import (BODY_BREAK_TYPES, body_read_broken, describe_error,
                               error_context, error_kind)
-from bunkrdl.models import (BunkrError, ChallengeRequired, Maintenance, NotFound,
+from bunkrdl.models import (BunkrError, ChallengeRequired, HostUnavailable, Maintenance, NotFound,
                             RateLimited, TransientError)
 from bunkrdl.requestlog import tag_error
 
@@ -166,6 +166,15 @@ class NotTransientTests(unittest.TestCase):
         self.assertEqual(error_kind(NotFound()), 'not_found')
         self.assertEqual(error_kind(RateLimited('HTTP 429', 120)), 'rate_limited')
         self.assertEqual(error_kind(TransientError('连接失败')), 'transient')
+
+    def test_dead_cdn_host_has_its_own_kind_and_names_the_host(self):
+        error = HostUnavailable('CDN 节点无响应：c3vi1-b.cdn.cr', host='c3vi1-b.cdn.cr')
+        self.assertEqual(error_kind(error), 'host_unavailable')
+        message = describe_error('host_unavailable', **error_context(error))
+        self.assertIn('CDN 节点无响应', message)
+        self.assertIn('c3vi1-b.cdn.cr', message)
+        # It is not a generic network blip: the user is told the files were skipped.
+        self.assertIn('跳过', message)
 
 
 class WordingTests(unittest.TestCase):

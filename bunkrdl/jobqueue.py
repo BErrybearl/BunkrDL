@@ -816,6 +816,11 @@ class Coordinator:
                            message='被网站限速，暂停派发新文件，稍后自动继续')
                 if self._gate.streak >= max(1, self.config.ratelimit_pause_after):
                     self._pause('ratelimit', RATE_LIMIT_PAUSE, work)
+            elif kind == 'host_unavailable':
+                # One CDN node blackholing its files says nothing about the site
+                # or the other nodes. Report the file, skip that node quickly and
+                # keep the queue running instead of tripping the failure latch.
+                pass
             else:
                 # The site answered without throttling us, so the probe is
                 # over; rate limiting never counts towards the failure latch.

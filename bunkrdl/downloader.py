@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -23,7 +24,7 @@ from .messages import (BODY_BREAK_TYPES, describe_error, error_context, error_de
 from .names import unique_names, _numbered
 from .requestlog import STAGE_BODY, log_request, tag_error
 from .resolver import _TRANSIENT_STATUSES, check_challenge
-from .models import (BunkrError, ChallengeRequired, Maintenance, QueueResult,
+from .models import (BunkrError, ChallengeRequired, HostUnavailable, Maintenance, QueueResult,
                      RateLimited, TransientError)
 
 # Failure kinds that get one more attempt in the end-of-round pass.
@@ -32,6 +33,67 @@ ROUND_RETRY_KINDS = ('rate_limited', 'transient', 'maintenance', 'size_mismatch'
 # A broken body stream may surface as a bare urllib3/http.client error rather
 # than a requests one; those must be recorded as a failure, not escape the queue.
 DOWNLOAD_ERRORS = (BunkrError, requests.RequestException, OSError) + BODY_BREAK_TYPES
+
+# A CDN node that accepts the signed request but never sends a byte is having a
+# node-level fault, not a per-file one: every file on that node will blackhole
+# the same way. Remember it briefly so the rest of that node's files fail fast
+# instead of each waiting out the whole read timeout, and so one dead node does
+# not look like a frozen queue.
+HOST_STALL_LIMIT = 2
+HOST_DEAD_TTL = 300.0
+_HOST_HEALTH = {}
+_HOST_LOCK = threading.Lock()
+_ALBUM_HOST = {}
+
+
+def host_dead_remaining(host, *, now=None):
+    """Seconds left on a host's dead mark, 0 when it is usable."""
+    if not host:
+        return 0.0
+    with _HOST_LOCK:
+        entry = _HOST_HEALTH.get(host)
+    if not entry:
+        return 0.0
+    now = time.monotonic() if now is None else now
+    return max(0.0, entry[1] - now)
+
+
+def note_host_stall(host, *, now=None):
+    """Count a zero-byte body timeout; True once the host is marked dead."""
+    if not host:
+        return False
+    now = time.monotonic() if now is None else now
+    with _HOST_LOCK:
+        stalls, deadline = _HOST_HEALTH.get(host, (0, 0.0))
+        if deadline > now:
+            return True
+        stalls += 1
+        if stalls >= HOST_STALL_LIMIT:
+            deadline = now + HOST_DEAD_TTL
+        _HOST_HEALTH[host] = (stalls, deadline)
+        return deadline > now
+
+
+def clear_host_health(host=None):
+    """Clear one host, or every host/album hint, after a success or in tests."""
+    with _HOST_LOCK:
+        if host is None:
+            _HOST_HEALTH.clear()
+            _ALBUM_HOST.clear()
+        else:
+            _HOST_HEALTH.pop(host, None)
+            for album, known in list(_ALBUM_HOST.items()):
+                if known == host:
+                    _ALBUM_HOST.pop(album, None)
+
+
+def _skip_dead_host(host, album_id=None):
+    """Fail fast (with a clear reason) when this node is known to blackhole."""
+    if not host or not host_dead_remaining(host):
+        return
+    if album_id is not None:
+        _ALBUM_HOST.setdefault(album_id, host)
+    raise HostUnavailable(f'CDN 节点无响应：{host}，已暂时跳过该节点上的文件', host=host)
 
 # Kept as a module-level alias: tests and callers import downloader._detail.
 _detail = error_detail
@@ -243,6 +305,14 @@ def _body_response(transport, url, headers, config, throttle, stop_event):
             tag_error(error, STAGE_BODY, url)
             log_request(STAGE_BODY, 'GET', url, error=error, started=started, seq=seq,
                         config=config)
+            # No headers means no body byte was served. Two such timeouts on the
+            # same host mean the node is blackholing downloads, so report it as a
+            # host fault and let the scheduler skip the node instead of retrying.
+            if isinstance(error, requests.Timeout):
+                host = urlsplit(url).hostname or ''
+                if note_host_stall(host):
+                    raise HostUnavailable(
+                        f'CDN 节点无响应：{host}，已暂时跳过该节点上的文件', host=host) from error
             raise
         with response:
             log_request(STAGE_BODY, 'GET', url, status=response.status_code,
@@ -315,6 +385,10 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
         if stop_event is not None and stop_event.is_set():
             raise DownloadStopped()
         partial, metadata, owner = _partial_paths(target, record)
+        # An album's files sit on one CDN node. If that node is already known to
+        # blackhole, skip resolving this file and fail it fast with the same
+        # clear reason; a later retry re-resolves once the mark expires.
+        _skip_dead_host(_ALBUM_HOST.get(record.album_id), record.album_id)
         try:
             link = _resolve(client, record, stop_event)
         except Exception as error:
@@ -325,6 +399,10 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
                 raise DownloadStopped() from None
             raise
         _update(store, record, cdn_name=link.cdn_name, link_url=link.url, link_expires=link.expires_at)
+        host = urlsplit(link.url).hostname or ''
+        with _HOST_LOCK:
+            _ALBUM_HOST[record.album_id] = host
+        _skip_dead_host(host, record.album_id)
         remote_path = urlsplit(link.url).path
         validator = owner.get('etag') or owner.get('last_modified')
         offset = partial.stat().st_size if partial.exists() else 0
@@ -467,6 +545,9 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
                 os.link(partial, target)
                 partial.unlink()
                 metadata.unlink()
+                # A finished body proves the node serves files again; drop any
+                # dead mark from an earlier stall so the rest of the album runs.
+                clear_host_health(host)
                 _update(store, record, status='done', last_error=None)
                 _emit(on_event, 'done', record, message='下载完成', local_path=str(target))
                 return target

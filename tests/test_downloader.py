@@ -17,6 +17,7 @@ from unittest.mock import patch
 import requests
 from urllib3 import exceptions as urllib3_errors
 
+import bunkrdl.downloader as downloader
 from bunkrdl.config import Config
 from bunkrdl.downloader import (DownloadStopped, download_file, run_queue,
                                 _completed_local, _partial_paths, _target)
@@ -24,7 +25,8 @@ from bunkrdl.jobqueue import _StoreLease
 from bunkrdl.names import safe_name
 from bunkrdl.names import unique_names
 from bunkrdl.resolver import BunkrClient
-from bunkrdl.models import Album, AlbumFile, BunkrError, ChallengeRequired, Maintenance, NotFound, RateLimited, ResolvedLink, TransientError
+from bunkrdl.models import (Album, AlbumFile, BunkrError, ChallengeRequired, HostUnavailable,
+                            Maintenance, NotFound, RateLimited, ResolvedLink, TransientError)
 from bunkrdl.store import Store
 
 
@@ -325,6 +327,31 @@ class DownloaderTests(unittest.TestCase):
         self.client.session = client_session
         self.assertEqual(self.single(session=explicit).read_bytes(), DATA)
         self.assertEqual((client_session.calls, explicit.calls), (0, 1))
+
+    def test_two_zero_byte_body_timeouts_mark_the_cdn_host_dead(self):
+        downloader.clear_host_health()
+        self.addCleanup(downloader.clear_host_health)
+
+        class Transport:
+            def get(self, url, **kwargs):
+                raise requests.exceptions.ReadTimeout('read timed out')
+
+        # The first stall is still a normal transient timeout.
+        with self.assertRaises(requests.exceptions.ReadTimeout):
+            with downloader._body_response(Transport(), 'https://dead.cdn.cr/f',
+                                           {}, self.config, None, None):
+                pass
+        # The second turns into a host fault with a clear reason.
+        with self.assertRaises(HostUnavailable) as caught:
+            with downloader._body_response(Transport(), 'https://dead.cdn.cr/f',
+                                           {}, self.config, None, None):
+                pass
+        self.assertIn('dead.cdn.cr', str(caught.exception))
+        self.assertGreater(downloader.host_dead_remaining('dead.cdn.cr'),
+                           downloader.HOST_DEAD_TTL - 1)
+        # Every later file on that node fails fast, before any request.
+        with self.assertRaises(HostUnavailable):
+            downloader._skip_dead_host('dead.cdn.cr', 'album')
 
     def test_redirects_gate_every_hop_and_keep_headers(self):
         from bunkrdl.limiter import RequestThrottle

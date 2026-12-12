@@ -10,8 +10,8 @@ from typing import Optional
 
 import requests
 
-from .models import (BunkrError, ChallengeRequired, Maintenance, NotFound, RateLimited,
-                     TransientError)
+from .models import (BunkrError, ChallengeRequired, HostUnavailable, Maintenance, NotFound,
+                     RateLimited, TransientError)
 from .requestlog import STAGES
 
 try:  # requests always ships urllib3; a moved import must not break the wording.
@@ -20,13 +20,15 @@ except Exception:  # pragma: no cover - only when urllib3 is absent
     _urllib3_errors = None
 
 # error_kind values carried on "failed" events
-ERROR_KINDS = ("maintenance", "not_found", "challenge", "rate_limited", "transient", "size_mismatch", "other")
+ERROR_KINDS = ("maintenance", "not_found", "challenge", "rate_limited", "host_unavailable",
+               "transient", "size_mismatch", "other")
 
 _ERROR_TEXT = {
     "maintenance": "服务器维护中，稍后点“重试失败的”",
     "not_found": "文件已被删除，可跳过",
     "challenge": "网站要求人机验证，已停止。换个网络或过一阵再试",
     "rate_limited": "多次被限速，稍后重试",
+    "host_unavailable": "CDN 节点无响应，已暂时跳过该节点上的文件；稍后点“重试失败的”",
     "transient": "网络不稳定，稍后重试",
     "size_mismatch": "文件不完整，稍后重试",
     "other": "下载失败",
@@ -119,6 +121,8 @@ def error_kind(exc: BaseException) -> str:
         return "not_found"
     if isinstance(exc, RateLimited):
         return "rate_limited"
+    if isinstance(exc, HostUnavailable):
+        return "host_unavailable"
     if isinstance(exc, (TransientError, requests.Timeout) + CONNECT_ERROR_TYPES):
         return "transient"
     if body_read_broken(exc):
@@ -248,6 +252,8 @@ def describe_error(kind: Optional[str], detail: Optional[str] = None, *,
             base = "服务器繁忙（503）"
         else:
             base = _ERROR_TEXT["rate_limited"]
+    elif kind == "host_unavailable":
+        base = _ERROR_TEXT["host_unavailable"]
     else:
         base = _ERROR_TEXT.get(kind, _ERROR_TEXT["other"])
         if kind == "other" and text:

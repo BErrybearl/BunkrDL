@@ -1157,7 +1157,12 @@
     const data = await api(albumPath(id, op), body);
     if (id !== state.albumId) return;
     clearSelection();
-    notify(batchMessage(op, data));
+    if (op === 'enqueue' && state.snapshot && state.snapshot.paused) {
+      // 入队成功但队列暂停时，必须说清下一步，否则看起来像“点下载没反应”。
+      notify(batchMessage(op, data) + ' · 队列已暂停，点顶栏「继续」开始下载', 'warn');
+    } else {
+      notify(batchMessage(op, data));
+    }
     markDirty();
     await refresh();
   }
@@ -1167,7 +1172,11 @@
     const id = state.albumId;
     await api(albumPath(id, 'enqueue'), { file_ids: [fileId], action: 'download' });
     if (id !== state.albumId) return;
-    notify('已提交重试');
+    if (state.snapshot && state.snapshot.paused) {
+      notify('已加入队列 · 队列已暂停，点顶栏「继续」开始下载', 'warn');
+    } else {
+      notify('已提交重试');
+    }
     markDirty();
     await refresh();
   }

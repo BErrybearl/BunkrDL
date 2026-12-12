@@ -418,6 +418,25 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.q.snapshot()['consecutive_failures'], 1)
         self.assertFalse(self.q.snapshot()['paused'])
 
+    def test_dead_cdn_host_failures_do_not_pause_the_queue(self):
+        # One node blackholing its files must not stop the whole queue: its
+        # failures are reported (so they can be retried) but never trip the
+        # consecutive-failure latch that pauses every lane.
+        self.add(('1', '2', '3', '4'))
+        self.q.set_concurrency('image', 1)
+        self.begin(('1', '2', '3', '4'))
+        for index, file_id in enumerate(('1', '2', '3'), 1):
+            self.ops.wait_calls(index)
+            self.ops.finish('a', file_id,
+                            ItemResult(FAILED, 'host_unavailable', 'CDN 节点无响应：dead.cdn.cr'))
+        self.ops.wait_calls(4)
+        snap = self.q.snapshot()
+        self.assertFalse(snap['paused'])
+        self.assertEqual(snap['consecutive_failures'], 0)
+        self.assertEqual(len([e for e in self.q.events()['events'] if e['type'] == 'failed']), 3)
+        self.ops.finish('a', '4')
+        self.idle()
+
     def test_challenge_pauses_both_lanes_immediately(self):
         self.add(('1', '2', '3'))
         self.add(('v',), album='b', kind='video')

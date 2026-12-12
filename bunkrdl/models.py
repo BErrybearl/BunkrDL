@@ -140,5 +140,19 @@ class TransientError(BunkrError):
     """Timeout / connection error; retry with backoff."""
 
 
+class HostUnavailable(BunkrError):
+    """A CDN host accepts the connection but never serves the file body.
+
+    This is a node-level fault (the signed request is valid, yet the host sends
+    no bytes), not a per-file error: the same node will blackhole every file it
+    hosts. Carrying the host lets the scheduler skip the rest of that node's
+    files quickly instead of waiting out the read timeout on each one.
+    """
+
+    def __init__(self, message: str = "CDN 节点无响应", host: Optional[str] = None):
+        super().__init__(message)
+        self.host = host
+
+
 class JobBusy(Exception):
     """Another process or job already holds the job lock for this state db."""
