@@ -66,6 +66,26 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.album_counts('a'), {**dict.fromkeys(STATUSES, 0), 'pending': 1, 'exported': 1})
         self.assertEqual(self.store.album_counts('missing'), dict.fromkeys(STATUSES, 0))
 
+    def test_album_kind_counts_and_error_summary(self):
+        self.store.upsert_album(Album('k', '分类', 'url', [
+            AlbumFile('1', 'a.jpg', 's', 'url', kind='image'),
+            AlbumFile('2', 'b.mp4', 's', 'url', kind='video'),
+            AlbumFile('3', 'c.bin', 's', 'url', kind='other'),
+            AlbumFile('4', 'd.jpg', 's', 'url', kind='image')]))
+        self.assertEqual(self.store.album_kind_counts('k'), {'image': 3, 'video': 1})
+        self.assertEqual(self.store.album_kind_counts('missing'), {'image': 0, 'video': 0})
+        for file_id, error in (('1', 'HTTP 503'), ('2', 'HTTP 503'), ('3', '连接超时')):
+            self.store.update_file('k', file_id, status='failed', last_error=error)
+        # 未失败、或失败但无错误文本的记录不计入汇总。
+        self.store.update_file('k', '4', status='pending', last_error='旧错误')
+        self.assertEqual(self.store.album_error_summary('k'),
+                         [{'reason': 'HTTP 503', 'count': 2}, {'reason': '连接超时', 'count': 1}])
+        self.assertEqual(self.store.album_error_summary('k', limit=1),
+                         [{'reason': 'HTTP 503', 'count': 2}])
+        self.store.update_file('k', '3', last_error='')
+        self.assertEqual(self.store.album_error_summary('k'), [{'reason': 'HTTP 503', 'count': 2}])
+        self.assertEqual(self.store.album_error_summary('missing'), [])
+
     def test_large_album_sql_filters_and_pagination(self):
         states = ('pending', 'downloading', 'failed', 'exported', 'done', 'skipped')
         files = [AlbumFile(str(i), f'File-{i % 31:02}.bin', 's', 'url',

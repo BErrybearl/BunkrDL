@@ -190,6 +190,27 @@ class StaticAssetTests(unittest.TestCase):
         self.assertIn('role="status"', html)
         self.assertIn('role="alert"', html)
 
+    def test_失败汇总与快捷并发与分页跳转控件齐备(self):
+        html = INDEX.read_text(encoding="utf-8")
+        for element_id in ("quick-image-concurrency", "quick-video-concurrency",
+                           "error-summary", "error-summary-list", "set-fail-pause-after",
+                           "page-first", "page-last", "page-jump", "page-go"):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        tag = re.search(r'<input id="set-fail-pause-after"[^>]*>', html).group(0)
+        for attr in ('type="number"', 'min="1"', 'max="20"', 'step="1"'):
+            self.assertIn(attr, tag, tag)
+        for option in ('value="6"', 'value="3"'):
+            self.assertIn(option, html)
+        css = CSS.read_text(encoding="utf-8")
+        self.assertIn('.btn-danger {', css)
+        self.assertIn('.error-summary {', css)
+        # 窄屏：左栏自然高度、相册列表自身滚动、芯片换行。
+        self.assertIn('max-height: none;', css)
+        self.assertIn('.album-list { max-height: 220px; overflow: auto; }', css)
+        self.assertIn('.chips { flex-wrap: wrap; }', css)
+        # 暂停按钮不得再使用不存在的类名。
+        self.assertNotIn("'btn danger'", APP.read_text(encoding="utf-8"))
+
     def test_no_external_references_or_personal_paths(self):
         for path in (INDEX, CSS, APP):
             text = path.read_text(encoding="utf-8")
@@ -647,4 +668,224 @@ await UI.openAlbum('abc');
 assert.ok(document.getElementById('guide').hidden === false);
 assert.equal(document.getElementById('guide-title').textContent, '相册读取失败');
 assert.ok(document.getElementById('guide-hint').textContent.includes('相册不存在'));
+""")
+
+    def test_图片视频芯片读取后端计数并在搜索时回落(self):
+        run_checks(r"""
+route(detailResponder({ total: 10, kind_counts: { image: 7, video: 3 } }));
+await UI.openAlbum('abc');
+const text = document.getElementById('filter-chips').children
+  .map(chip => chip.textContent).join('|');
+assert.ok(text.includes('图片7'), '无搜索词时直接显示后端统计：' + text);
+assert.ok(text.includes('视频3'), text);
+assert.ok(!text.includes('图片—'), text);
+
+// 有搜索词时沿用服务端筛选计数，未取到前显示 —。
+UI.applySearch('示例');
+await sleep(260);
+const searched = document.getElementById('filter-chips').children
+  .map(chip => chip.textContent).join('|');
+assert.ok(searched.includes('图片—'), '有搜索词时应回落服务端筛选计数：' + searched);
+""")
+
+    def test_失败原因汇总条显示并可点击切到失败筛选(self):
+        run_checks(r"""
+UI.bindEvents();
+route(detailResponder({
+  total: 10,
+  error_summary: [
+    { reason: '服务器繁忙（503）', count: 61 },
+    { reason: '连接超时（可能是代理或网络问题）', count: 4 }
+  ]
+}));
+await UI.openAlbum('abc');
+const box = document.getElementById('error-summary');
+assert.equal(box.hidden, false, '有失败原因时应显示汇总条');
+const text = document.getElementById('error-summary-list').textContent;
+assert.ok(text.includes('服务器繁忙（503）'), text);
+assert.ok(text.includes('× 61'), text);
+assert.equal(document.getElementById('error-summary-list').children.length, 2);
+
+// 点一下直接切到“失败”筛选。
+document.getElementById('error-summary-list').children[0].click();
+await sleep(30);
+assert.equal(S.filter, 'failed');
+assert.equal(box.hidden, false, '“失败”筛选下仍显示汇总条');
+
+// 与失败无关的筛选不显示。
+await UI.setFilter('done');
+assert.equal(box.hidden, true);
+""")
+
+    def test_失败原因汇总条在无数据时隐藏(self):
+        run_checks(r"""
+route(detailResponder({ total: 3 }));
+await UI.openAlbum('abc');
+assert.equal(document.getElementById('error-summary').hidden, true);
+assert.equal(document.getElementById('error-summary-list').children.length, 0);
+""")
+
+    def test_顶栏并发快捷选择同步快照并提交(self):
+        run_checks(r"""
+UI.bindEvents();
+let posted = null;
+route((path, body) => {
+  if (path === '/api/queue/concurrency' && body) { posted = body; return {}; }
+  return statePayload({ next: 2, snapshot: { lanes: {
+    image: { setting: 3, effective: 3, cooldown_until: 0 },
+    video: { setting: 2, effective: 2, cooldown_until: 0 }
+  } } });
+});
+await UI.refresh();
+const imageSelect = document.getElementById('quick-image-concurrency');
+const videoSelect = document.getElementById('quick-video-concurrency');
+assert.equal(imageSelect.value, '3', '应与快照里的图片并发一致');
+assert.equal(videoSelect.value, '2', '应与快照里的视频并发一致');
+
+imageSelect.value = '1';
+imageSelect.listeners.change[0]();
+await sleep(20);
+assert.deepEqual(posted, { lane: 'image', value: 1 }, '应调用并发接口：' + JSON.stringify(posted));
+posted = null;
+
+videoSelect.value = '3';
+videoSelect.listeners.change[0]();
+await sleep(20);
+assert.deepEqual(posted, { lane: 'video', value: 3 });
+
+// 超过上限的取值不提交。
+resetRequests();
+posted = null;
+imageSelect.value = '9';
+imageSelect.listeners.change[0]();
+await sleep(20);
+assert.equal(posted, null, '越界并发不提交');
+""")
+
+    def test_设置抽屉读写连续失败暂停阈值(self):
+        run_checks(r"""
+let saved = null;
+const payload = {
+  download_root: 'D:/下载', image_concurrency: 3, video_concurrency: 2,
+  web_request_interval: 0.7, web_cooldown: 120, domains: ['bunkr.cr'],
+  api_url: 'https://dl.example/api', sign_url: 'https://sign.example/sign',
+  api_timeout: 30, read_timeout: 60, fail_pause_after: 5,
+  config_path: 'C:/配置/config.toml', state_db: 'C:/状态/state.db'
+};
+route((path, body) => {
+  if (path === '/api/settings' && body) { saved = body; return { settings: body.settings }; }
+  if (path === '/api/settings') return payload;
+  return statePayload({});
+});
+await UI.openSettings();
+const field = document.getElementById('set-fail-pause-after');
+assert.equal(field.value, '5', '应回填后端返回的阈值');
+
+field.value = '7';
+await UI.saveSettings();
+assert.equal(saved.settings.fail_pause_after, 7);
+
+for (const bad of ['0', '21', '2.5', 'abc']) {
+  field.value = bad;
+  assert.throws(() => UI.collectSettings(), /1–20/, bad + ' 应被拦截');
+}
+field.value = '';
+assert.equal(UI.collectSettings().fail_pause_after, undefined, '留空表示沿用当前设置');
+
+// 旧版后端未返回该字段时回落到默认 3。
+UI.fillSettings({});
+assert.equal(field.value, '3');
+""")
+
+    def test_分页首页末页与页码跳转(self):
+        run_checks(r"""
+UI.bindEvents();
+route(detailResponder({ total: 5000 }));
+await UI.openAlbum('abc');
+const first = document.getElementById('page-first');
+const last = document.getElementById('page-last');
+assert.equal(first.disabled, true, '第 1 页时“首页”不可用');
+assert.equal(last.disabled, false);
+assert.ok(document.getElementById('page-info').textContent.includes('1 / 50'));
+
+last.click();
+await sleep(40);
+assert.equal(S.page, 50, '末页应跳到最后一页');
+assert.ok(document.getElementById('page-info').textContent.includes('50 / 50'));
+assert.equal(last.disabled, true);
+
+first.click();
+await sleep(40);
+assert.equal(S.page, 1, '首页应回到第 1 页');
+assert.equal(first.disabled, true);
+
+resetRequests();
+document.getElementById('page-jump').value = '7';
+document.getElementById('page-go').click();
+await sleep(40);
+assert.equal(S.page, 7, '跳转按钮应跳到指定页');
+assert.ok(requests.some(item => item.path.includes('page=7')), JSON.stringify(requests));
+
+resetRequests();
+document.getElementById('page-jump').value = '999';
+await UI.jumpToPage();
+assert.equal(requests.length, 0, '越界页码不发请求');
+assert.equal(S.page, 7);
+assert.ok(document.getElementById('notice').textContent.includes('1 至 50'));
+""")
+
+    def test_点击空白或按_Escape_收起菜单(self):
+        run_checks(r"""
+UI.bindEvents();
+const details = document.createElement('details');
+details.className = 'menu';
+const summary = document.createElement('summary');
+summary.parentNode = details;
+const item = document.createElement('button');
+item.className = 'menu-item';
+item.parentNode = details;
+details.append(summary, item);
+
+details.open = true;
+UI.rememberMenu(details);
+docListeners.click.forEach(fn => fn({ target: item }));
+assert.equal(details.open, false, '点菜单项后应收起所属菜单');
+
+details.open = true;
+UI.rememberMenu(details);
+docListeners.click.forEach(fn => fn({ target: document.body }));
+assert.equal(details.open, false, '点空白处应收起菜单');
+
+details.open = true;
+UI.rememberMenu(details);
+document.getElementById('settings-drawer').hidden = false;
+docListeners.keydown.forEach(fn => fn({ key: 'Escape' }));
+assert.equal(details.open, false, 'Escape 应收起菜单');
+assert.equal(document.getElementById('settings-drawer').hidden, true, 'Escape 应同时关闭设置抽屉');
+""")
+
+    def test_暂停按钮按暂停类型使用不同样式(self):
+        run_checks(r"""
+const paused = kind => statePayload({ next: 2, snapshot: {
+  paused: true, pause_kind: kind, pause_reason: '连续失败，已暂停', active: []
+} });
+route(path => isState(path) ? paused('failures') : albumPayload({}));
+await UI.refresh();
+assert.equal(document.getElementById('pause').className, 'btn btn-danger',
+             '自动暂停应标红提醒');
+assert.equal(document.getElementById('pause').textContent, '继续');
+
+route(path => isState(path) ? paused('user') : albumPayload({}));
+await UI.refresh();
+assert.equal(document.getElementById('pause').className, 'btn btn-primary',
+             '手动暂停应突出“继续”主动作');
+
+route(path => isState(path) ? paused('restart') : albumPayload({}));
+await UI.refresh();
+assert.equal(document.getElementById('pause').className, 'btn btn-primary');
+
+route(path => isState(path) ? statePayload({ next: 3 }) : albumPayload({}));
+await UI.refresh();
+assert.equal(document.getElementById('pause').className, 'btn', '正常运行时保持普通样式');
+assert.equal(document.getElementById('pause').textContent, '暂停全部');
 """)

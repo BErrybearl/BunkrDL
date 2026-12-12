@@ -38,6 +38,23 @@
     <span id="cooldown-text" class="cooldown-text">正常</span>
     <span id="cooldown-note" class="muted small"></span>
     <progress id="cooldown-bar" class="cooldown-bar" max="100" value="0" hidden aria-label="冷却剩余时间"></progress>
+    <div class="quick-concurrency">
+      <label class="quick-lane" for="quick-image-concurrency">图片并发</label>
+      <select id="quick-image-concurrency" class="quick-select" aria-label="图片同时下载数">
+        <option value="1">1</option>
+        <option value="2" selected>2</option>
+        <option value="3">3</option>
+        <option value="4">4</option>
+        <option value="5">5</option>
+        <option value="6">6</option>
+      </select>
+      <label class="quick-lane" for="quick-video-concurrency">视频并发</label>
+      <select id="quick-video-concurrency" class="quick-select" aria-label="视频同时下载数">
+        <option value="1" selected>1</option>
+        <option value="2">2</option>
+        <option value="3">3</option>
+      </select>
+    </div>
   </div>
 </header>
 
@@ -125,6 +142,10 @@
         <div class="filter-bar">
           <div id="filter-chips" class="chips" role="group" aria-label="按状态或类型筛选"></div>
         </div>
+        <div id="error-summary" class="error-summary" role="status" aria-live="polite" hidden>
+          <span class="error-summary-title">失败原因</span>
+          <div id="error-summary-list" class="error-summary-list"></div>
+        </div>
         <div class="table-bar">
           <span id="file-summary" class="file-summary">共 0 个文件</span>
           <div class="table-tools">
@@ -184,9 +205,14 @@
         </div>
 
         <div class="pager" role="group" aria-label="分页">
+          <button id="page-first" class="btn btn-small" type="button">首页</button>
           <button id="page-prev" class="btn btn-small" type="button">上一页</button>
           <span id="page-info" class="page-info">第 1 / 1 页</span>
           <button id="page-next" class="btn btn-small" type="button">下一页</button>
+          <button id="page-last" class="btn btn-small" type="button">末页</button>
+          <label class="sr-only" for="page-jump">跳到第几页</label>
+          <input id="page-jump" class="page-jump" type="number" min="1" step="1" inputmode="numeric" placeholder="页码">
+          <button id="page-go" class="btn btn-small" type="button">跳转</button>
           <span class="muted small">只渲染当前页，切换筛选或排序会回到第 1 页。</span>
         </div>
       </section>
@@ -229,6 +255,10 @@
             <label for="set-cooldown">冷却时长（秒）</label>
             <input id="set-cooldown" type="number" min="1" step="1">
           </div>
+        </div>
+        <div class="field">
+          <label for="set-fail-pause-after">连续失败暂停阈值（1–20）</label>
+          <input id="set-fail-pause-after" type="number" min="1" max="20" step="1">
         </div>
       </section>
 

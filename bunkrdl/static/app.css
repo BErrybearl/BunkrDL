@@ -89,7 +89,14 @@ textarea { resize: vertical; }
 .btn-primary:hover:not(:disabled) { background: var(--accent-dark); border-color: var(--accent-dark); }
 .btn-ghost { border-color: transparent; background: transparent; }
 .btn-ghost:hover:not(:disabled) { background: #eef2f7; }
-.btn-danger { color: var(--danger); }
+.btn-danger { color: var(--danger); border-color: #fca5a5; }
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.btn-ghost.btn-danger { border-color: transparent; background: transparent; }
+.btn-ghost.btn-danger:hover:not(:disabled) { background: var(--danger-soft); border-color: transparent; }
 .btn-small { padding: 4px 9px; font-size: 13px; }
 
 .link-btn {
@@ -214,6 +221,14 @@ textarea { resize: vertical; }
 .cooldown-text { font-weight: 600; white-space: nowrap; }
 .cooldown-note { flex: 1; min-width: 0; }
 .cooldown-bar { flex: 0 1 220px; width: 220px; height: 6px; accent-color: var(--warn); }
+.quick-concurrency { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.quick-lane { font-size: 12px; color: var(--muted); }
+.quick-select {
+  padding: 2px 4px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---------- 状态条 ---------- */
 .banner {
@@ -439,6 +454,37 @@ textarea { resize: vertical; }
 }
 .chip-active .chip-count { background: rgb(255 255 255 / 22%); color: #fff; }
 
+/* 失败原因汇总条：紧凑一行，可折行；点一下切到“失败”筛选。 */
+.error-summary {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  background: var(--danger-soft);
+  border: 1px solid #fecaca;
+  border-radius: var(--radius);
+  font-size: 12px;
+}
+.error-summary-title { color: var(--danger); font-weight: 600; white-space: nowrap; }
+.error-summary-list { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
+.error-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid #fecaca;
+  border-radius: 999px;
+  background: var(--card);
+  color: #991b1b;
+  font-size: 12px;
+}
+.error-chip:hover { background: #fee2e2; border-color: #fca5a5; }
+.error-chip-reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34em; }
+.error-chip-count { color: var(--danger); font-variant-numeric: tabular-nums; }
+
 .table-bar { flex: none; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .file-summary { font-size: 13px; color: var(--muted); }
 .table-tools { margin-left: auto; display: flex; gap: 6px; align-items: center; }
@@ -565,6 +611,7 @@ textarea { resize: vertical; }
   flex-wrap: wrap;
 }
 .page-info { font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.page-jump { width: 84px; padding: 3px 6px; font-size: 13px; }
 
 /* ---------- 设置抽屉 ---------- */
 .drawer {
@@ -619,8 +666,16 @@ textarea { resize: vertical; }
   .sidebar {
     border-right: 0;
     border-bottom: 1px solid var(--line);
-    max-height: 320px;
+    /* 窄屏改为自然高度，底部提示不再被 320px 上限裁切。 */
+    max-height: none;
   }
+  .album-list { max-height: 220px; overflow: auto; }
+  .side-note { flex: none; }
+  /* 筛选芯片允许换行，不再横向滚动。 */
+  .filter-bar { overflow: visible; padding-bottom: 0; }
+  .chips { flex-wrap: wrap; }
+  .cooldown-row { flex-wrap: wrap; }
+  .quick-concurrency { margin-left: auto; }
   .workspace { padding: 12px; }
   .topbar { padding: 8px 12px 6px; }
   .topbar-main { gap: 8px; }
