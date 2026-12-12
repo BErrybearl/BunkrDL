@@ -215,6 +215,43 @@ def _fallback_query(records, filter_by, search, sort_by, sort_dir, page, page_si
             "page": page, "page_size": page_size, "pages": pages}
 
 
+def _album_kind_counts(store, ident, records=None):
+    """图片 / 视频数量：优先用索引统计接口，旧 FakeStore 退回内存计数。"""
+    getter = getattr(store, "album_kind_counts", None)
+    if callable(getter):
+        counts = getter(ident)
+        if isinstance(counts, dict):
+            return {"image": int(counts.get("image", 0) or 0),
+                    "video": int(counts.get("video", 0) or 0)}
+    source = store.list_files(ident) if records is None else records
+    return {"image": sum(1 for r in source if r.kind != "video"),
+            "video": sum(1 for r in source if r.kind == "video")}
+
+
+def _album_error_summary(store, ident, records=None, limit=5):
+    """失败原因按原因分组取前几条；reason 一律转成中文提示。"""
+    getter = getattr(store, "album_error_summary", None)
+    if callable(getter):
+        rows = getter(ident)
+    else:
+        source = store.list_files(ident) if records is None else records
+        counts = {}
+        for record in source:
+            if record.status == "failed" and record.last_error:
+                counts[record.last_error] = counts.get(record.last_error, 0) + 1
+        rows = [{"reason": reason, "count": count} for reason, count in counts.items()]
+    merged = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        reason = _file_error(row.get("reason") or "")
+        if not reason:
+            continue
+        merged[reason] = merged.get(reason, 0) + int(row.get("count") or 0)
+    ordered = sorted(merged.items(), key=lambda item: -item[1])[:limit]
+    return [{"reason": reason, "count": count} for reason, count in ordered]
+
+
 def _album_query(params):
     """Parse and validate the paged album query string; bad input is a 400."""
     def single(name, default=None):
@@ -622,6 +659,7 @@ def make_server(config, store=None, host=None, port=None):
                 return
             title, url = header
             query = _album_query(params)
+            records = None
             if hasattr(store, "query_files") and hasattr(store, "album_counts"):
                 result = store.query_files(ident, filter_by=query["filter_by"], search=query["search"],
                                            sort_by=query["sort_by"], sort_dir=query["sort_dir"],
@@ -635,6 +673,8 @@ def make_server(config, store=None, host=None, port=None):
                                          query["page"], query["page_size"])
                 counts = {status: sum(r.status == status for r in records) for status in STATUSES}
                 total = len(records)
+            kind_counts = _album_kind_counts(store, ident, records)
+            error_summary = _album_error_summary(store, ident, records)
             queued = queued_ids(ident)
             active = {item["file_id"]: item for item in coordinator.snapshot().get("active") or []
                       if item.get("album_id") == ident}
@@ -655,7 +695,8 @@ def make_server(config, store=None, host=None, port=None):
                 item.pop("link_url", None)
                 files.append(item)
             self.send_data(200, {"album_id": ident, "title": title, "url": url,
-                                 "files": files, "counts": counts, "total": total,
+                                 "files": files, "counts": counts, "kind_counts": kind_counts,
+                                 "error_summary": error_summary, "total": total,
                                  "total_filtered": result["total_filtered"],
                                  "page": result["page"], "page_size": result["page_size"],
                                  "pages": result["pages"],

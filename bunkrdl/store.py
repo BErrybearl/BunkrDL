@@ -360,6 +360,25 @@ class Store:
                                            (album_id,)))
             return {status: counts.get(status, 0) for status in STATUSES}
 
+    def album_kind_counts(self, album_id: str) -> dict[str, int]:
+        """图片 / 视频数量：一次查询走 idx_files_album_kind，不整册取文件。"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(SUM(kind != 'video'), 0), COALESCE(SUM(kind = 'video'), 0) "
+                'FROM files WHERE album_id=?', (album_id,)).fetchone()
+        return {'image': int(row[0]), 'video': int(row[1])}
+
+    def album_error_summary(self, album_id: str, limit: int = 5) -> list[dict]:
+        """失败文件的错误原因汇总，按条数降序取前 limit 条。"""
+        limit = max(1, min(int(limit), 50))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT last_error, COUNT(*) FROM files WHERE album_id=? AND status='failed' "
+                "AND last_error IS NOT NULL AND last_error <> '' "
+                'GROUP BY last_error ORDER BY COUNT(*) DESC, last_error LIMIT ?',
+                (album_id, limit)).fetchall()
+        return [{'reason': row[0], 'count': row[1]} for row in rows]
+
     @staticmethod
     def _query_scope(album_id, filter_by, search):
         if filter_by not in _FILE_FILTERS:

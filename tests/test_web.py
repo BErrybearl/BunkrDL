@@ -247,6 +247,21 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.export.download_url.call_args.args[2], {'1': '同名.jpg', '2': '视频.mp4', '3': '同名 (2).jpg'})
         self.assertEqual(self.q.calls, [])
 
+    def test_detail_reports_kind_counts_and_error_summary(self):
+        status, data = self.request('/api/albums/abc')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['kind_counts'], {'image': 2, 'video': 1})
+        self.assertEqual(data['error_summary'], [{'reason': '连接超时', 'count': 1}])
+        # 英文错误在汇总里同样转成中文，且不泄露请求细节。
+        self.store.records[0].status = 'failed'
+        self.store.records[0].last_error = 'HTTP 503 from https://cdn.example/a?token=secret'
+        data = self.request('/api/albums/abc')[1]
+        reasons = {row['reason']: row['count'] for row in data['error_summary']}
+        self.assertEqual(reasons.get('服务器繁忙（503）'), 1)
+        for reason in reasons:
+            self.assertNotIn('token', reason)
+            self.assertNotIn('https://', reason)
+
     def test_expired_unknown_and_nonexported_links_are_not_exposed(self):
         for expiry in (None, time.time()-1):
             self.store.records[2].link_expires = expiry
@@ -981,6 +996,20 @@ class PagedAlbumApiTests(unittest.TestCase):
         self.assertEqual((data['page'], [f['file_id'] for f in data['files']]),
                          (3, ['f10', 'f11']))
         self.assertEqual(self.album()['page_size'], 100)
+
+    def test_detail_includes_kind_counts_and_error_summary(self):
+        data = self.album()
+        self.assertEqual(data['kind_counts'], {'image': 8, 'video': 4})
+        self.assertEqual(data['error_summary'], [{'reason': '连接超时', 'count': 1}])
+        # 英文错误在汇总里转成中文，并与同类中文错误合并计数。
+        self.store.update_file('abc', 'f03', status='failed', last_error='HTTP 503')
+        self.store.update_file('abc', 'f04', status='failed', last_error='HTTP 503')
+        summary = self.album()['error_summary']
+        self.assertEqual(summary[0], {'reason': '服务器繁忙（503）', 'count': 2})
+        self.assertEqual(summary[1], {'reason': '连接超时', 'count': 1})
+        # 筛选与搜索不影响全册的图片/视频计数。
+        self.assertEqual(self.album('?q=' + quote('示例'))['kind_counts'],
+                         {'image': 8, 'video': 4})
 
     def test_filters_and_search_are_applied_server_side(self):
         data = self.album('?filter=video')

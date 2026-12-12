@@ -364,6 +364,7 @@
     $('speed').textContent = formatBytes(snap.speed || 0) + '/秒';
     renderActiveCards(active);
     renderCooldown(snap);
+    renderQuickConcurrency(snap);
     renderPause(snap, active);
     renderBanner(snap, active);
   }
@@ -460,7 +461,34 @@
     const button = $('pause');
     button.textContent = waiting ? '正在暂停…' : snap.paused ? '继续' : '暂停全部';
     button.disabled = waiting || state.stopping;
-    button.className = snap.paused ? (isAutoPause(snap) ? 'btn danger' : 'btn') : 'btn';
+    // 自动暂停标红提醒先排查问题；手动暂停与重启等待用主色突出“继续”这个主动作。
+    if (snap.paused) button.className = isAutoPause(snap) ? 'btn btn-danger' : 'btn btn-primary';
+    else button.className = 'btn';
+  }
+
+  // 顶栏并发快捷选择：与快照里的通道设置保持同步，改完立刻生效。
+  function renderQuickConcurrency(snap) {
+    const lanes = snap.lanes || {};
+    for (const lane of ['image', 'video']) {
+      const select = $(lane === 'image' ? 'quick-image-concurrency' : 'quick-video-concurrency');
+      if (!select) continue;
+      select.disabled = !!state.stopping;
+      const setting = (lanes[lane] || {}).setting;
+      if (document.activeElement !== select && setting !== undefined && setting !== null) {
+        select.value = String(setting);
+      }
+    }
+  }
+
+  async function changeConcurrency(lane, value) {
+    if (lane !== 'image' && lane !== 'video') return;
+    const limit = lane === 'image' ? 6 : 3;
+    const number = Number(value);
+    if (!Number.isInteger(number) || number < 1 || number > limit) return;
+    await api('queue/concurrency', { lane: lane, value: number });
+    notify((lane === 'image' ? '图片' : '视频') + '同时下载数已设为 ' + number);
+    markDirty();
+    await refresh();
   }
 
   function renderBanner(snap, active) {
@@ -650,6 +678,7 @@
     setPane('detail');
     renderAlbumHead();
     renderFilterChips();
+    renderErrorSummary();
     renderFiles();
     renderPager();
     updateSortMarks();
@@ -687,8 +716,43 @@
     if (filter === 'unfinished') {
       return (counts.pending || 0) + (counts.downloading || 0) + (counts.failed || 0) + (counts.exported || 0);
     }
-    if (filter === 'image' || filter === 'video') return state.filterTotals[filter + '|' + state.q];
+    if (filter === 'image' || filter === 'video') {
+      // 没有搜索词时直接用后端统计的图片/视频数量，不再显示“—”。
+      const kinds = album.kind_counts;
+      if (!state.q && kinds) {
+        const total = Number(kinds[filter]);
+        if (Number.isFinite(total)) return total;
+      }
+      return state.filterTotals[filter + '|' + state.q];
+    }
     return counts[filter] || 0;
+  }
+
+  // 失败原因汇总条：一眼看出是本地网络问题还是某个 CDN 节点故障。
+  function renderErrorSummary() {
+    const box = $('error-summary');
+    if (!box) return;
+    const list = $('error-summary-list');
+    const album = state.album;
+    const rows = (album && album.error_summary) || [];
+    const visible = rows.length > 0 && ['all', 'failed', 'unfinished'].includes(state.filter);
+    if (!visible) {
+      box.hidden = true;
+      if (list) list.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    if (!list) return;
+    const nodes = rows.slice(0, 5).map(row => {
+      const chip = el('button', undefined, 'error-chip');
+      chip.type = 'button';
+      chip.title = '点一下切到“失败”筛选，便于逐条重试';
+      chip.append(el('span', row.reason, 'error-chip-reason'),
+                  el('span', '× ' + (row.count || 0), 'error-chip-count'));
+      chip.addEventListener('click', () => guard(() => setFilter('failed')));
+      return chip;
+    });
+    list.replaceChildren(...nodes);
   }
 
   function renderFilterChips() {
@@ -906,10 +970,33 @@
     const pages = Math.max(1, album.pages || 1);
     const page = album.page || 1;
     $('page-info').textContent = '第 ' + page + ' / ' + pages + ' 页';
+    $('page-first').disabled = page <= 1;
     $('page-prev').disabled = page <= 1;
     $('page-next').disabled = page >= pages;
+    $('page-last').disabled = page >= pages;
+    const jump = $('page-jump');
+    if (jump) {
+      jump.max = String(pages);
+      if (jump.dataset) jump.dataset.pages = String(pages);
+    }
     const sizeSelect = $('page-size');
     if (sizeSelect && document.activeElement !== sizeSelect) sizeSelect.value = String(state.pageSize);
+  }
+
+  // 页码跳转：只接受 1 到总页数的整数，越界时提示而不发请求。
+  async function jumpToPage() {
+    if (!state.album) return;
+    const input = $('page-jump');
+    const raw = String(input.value || '').trim();
+    const pages = Math.max(1, state.album.pages || 1);
+    const value = Number(raw);
+    if (!raw || !Number.isInteger(value) || value < 1 || value > pages) {
+      notify('请输入 1 至 ' + pages + ' 的页码', 'warn');
+      input.focus();
+      return;
+    }
+    input.value = '';
+    await setPage(value);
   }
 
   function updateSortMarks() {
@@ -1282,6 +1369,7 @@
     video_concurrency: 'set-video-concurrency',
     web_request_interval: 'set-request-interval',
     web_cooldown: 'set-cooldown',
+    fail_pause_after: 'set-fail-pause-after',
     domains: 'set-domains',
     api_url: 'set-api-url',
     sign_url: 'set-sign-url',
@@ -1290,17 +1378,23 @@
     config_path: 'set-config-path',
     state_db: 'set-state-db'
   };
+  const DEFAULT_FAIL_PAUSE_AFTER = 3;
 
   function fillSettings(data) {
     for (const key of Object.keys(SETTINGS_FIELDS)) {
       const node = $(SETTINGS_FIELDS[key]);
       if (!node) continue;
-      const value = data[key];
+      let value = data[key];
+      // 旧版后端未返回该字段时回落到默认值，避免输入框空着被误清空。
+      if (key === 'fail_pause_after' && (value === undefined || value === null || value === '')) {
+        value = DEFAULT_FAIL_PAUSE_AFTER;
+      }
       node.value = Array.isArray(value) ? value.join('\n') : value === undefined || value === null ? '' : String(value);
     }
   }
 
   function collectSettings() {
+    const failPauseRaw = ($('set-fail-pause-after').value || '').trim();
     const settings = {
       download_root: ($('set-download-root').value || '').trim(),
       image_concurrency: Number($('set-image-concurrency').value),
@@ -1313,6 +1407,14 @@
       api_timeout: Number($('set-api-timeout').value),
       read_timeout: Number($('set-read-timeout').value)
     };
+    // 留空表示沿用当前设置；填写了就必须是 1–20 的整数。
+    if (failPauseRaw) {
+      const failPause = Number(failPauseRaw);
+      if (!Number.isInteger(failPause) || failPause < 1 || failPause > 20) {
+        throw new Error('连续失败暂停阈值须为 1–20 的整数');
+      }
+      settings.fail_pause_after = failPause;
+    }
     if (!settings.download_root) throw new Error('请填写下载目录');
     if (!Number.isInteger(settings.image_concurrency) || settings.image_concurrency < 1 || settings.image_concurrency > 6) {
       throw new Error('图片同时下载数须为 1–6 的整数');
@@ -1391,7 +1493,8 @@
     state.stopping = true;
     stopPolling();
     $('stopped-bar').hidden = false;
-    for (const id of ['pause', 'settings-open', 'shutdown', 'add-submit', 'batch-submit']) {
+    for (const id of ['pause', 'settings-open', 'shutdown', 'add-submit', 'batch-submit',
+                      'quick-image-concurrency', 'quick-video-concurrency']) {
       const node = $(id);
       if (node) node.disabled = true;
     }
@@ -1454,6 +1557,42 @@
     }
   }
 
+  // ---------------- 下拉菜单 ----------------
+  // 只记录展开中的菜单，不依赖 querySelectorAll，便于离线单测。
+  const openMenus = new Set();
+
+  function rememberMenu(menu) {
+    if (!menu || menu.tagName !== 'DETAILS') return;
+    if (menu.open) openMenus.add(menu);
+    else openMenus.delete(menu);
+  }
+
+  function closeMenus(except) {
+    for (const menu of [...openMenus]) {
+      if (menu === except) continue;
+      menu.open = false;
+      openMenus.delete(menu);
+    }
+  }
+
+  // 沿 parentNode 向上找所属的 details.menu（假 DOM 里没有 closest）。
+  function menuOf(node) {
+    let current = node || null;
+    while (current) {
+      if (current.tagName === 'DETAILS'
+          && String(current.className || '').split(/\s+/).includes('menu')) {
+        return current;
+      }
+      current = current.parentNode || null;
+    }
+    return null;
+  }
+
+  function isMenuItem(node) {
+    return !!node && node.tagName === 'BUTTON'
+      && String(node.className || '').split(/\s+/).includes('menu-item');
+  }
+
   function bindEvents() {
     const form = $('add-form');
     if (form) form.addEventListener('submit', event => {
@@ -1503,8 +1642,20 @@
     $('check-start').addEventListener('click', () => guard(runCheck));
     $('search').addEventListener('input', () => applySearch($('search').value));
     $('page-size').addEventListener('change', () => guard(() => setPageSize($('page-size').value)));
+    $('page-first').addEventListener('click', () => guard(() => setPage(1)));
     $('page-prev').addEventListener('click', () => guard(() => setPage(state.page - 1)));
     $('page-next').addEventListener('click', () => guard(() => setPage(state.page + 1)));
+    $('page-last').addEventListener('click', () => guard(() => setPage(state.album ? state.album.pages : 1)));
+    $('page-go').addEventListener('click', () => guard(jumpToPage));
+    $('page-jump').addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      guard(jumpToPage);
+    });
+    $('quick-image-concurrency').addEventListener('change', () => guard(
+      () => changeConcurrency('image', $('quick-image-concurrency').value)));
+    $('quick-video-concurrency').addEventListener('change', () => guard(
+      () => changeConcurrency('video', $('quick-video-concurrency').value)));
     for (const key of SORT_KEYS) {
       const node = $('sort-' + key);
       if (node) node.addEventListener('click', () => guard(() => setSort(key)));
@@ -1522,8 +1673,27 @@
     $('act-copy').addEventListener('click', () => guard(() => copyLinks(
       ((state.album && state.album.files) || []).filter(file => state.chosen.has(file.file_id)))));
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && !$('settings-drawer').hidden) closeSettings();
+      if (event.key !== 'Escape') return;
+      closeMenus();
+      if (!$('settings-drawer').hidden) closeSettings();
     });
+    // 点菜单项后收起所属菜单；点空白处收起所有菜单。
+    document.addEventListener('click', event => {
+      const menu = menuOf(event.target);
+      if (!menu) {
+        closeMenus();
+        return;
+      }
+      if (isMenuItem(event.target)) {
+        menu.open = false;
+        openMenus.delete(menu);
+        return;
+      }
+      // 点另一个菜单的标题时，先收起别的菜单，交给浏览器切换本菜单。
+      if (event.target && event.target.tagName === 'SUMMARY') closeMenus(menu);
+    });
+    // toggle 不冒泡，用捕获阶段记录展开状态。
+    document.addEventListener('toggle', event => rememberMenu(event.target), true);
   }
 
   function boot() {
@@ -1541,6 +1711,7 @@
   window.BunkrUI = {
     state: state,
     boot: boot,
+    bindEvents: bindEvents,
     startPolling: startPolling,
     stopPolling: stopPolling,
     refresh: refresh,
@@ -1552,6 +1723,13 @@
     setSort: setSort,
     setPage: setPage,
     setPageSize: setPageSize,
+    jumpToPage: jumpToPage,
+    changeConcurrency: changeConcurrency,
+    renderQuickConcurrency: renderQuickConcurrency,
+    renderErrorSummary: renderErrorSummary,
+    countFor: countFor,
+    closeMenus: closeMenus,
+    rememberMenu: rememberMenu,
     applySearch: applySearch,
     selectPageAll: selectPageAll,
     toggleChosen: toggleChosen,
