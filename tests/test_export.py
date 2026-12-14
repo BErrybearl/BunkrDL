@@ -60,9 +60,11 @@ class FakeClient:
     def __init__(self, outcomes=None):
         self.outcomes = outcomes or {}
         self.calls = []
+        self.stop_events = []
 
-    def resolve(self, file):
+    def resolve(self, file, stop_event=None):
         self.calls.append(file.file_id)
+        self.stop_events.append(stop_event)
         outcomes = self.outcomes.get(file.file_id, [])
         value = outcomes.pop(0) if outcomes else ResolvedLink(
             'https://cdn.test/' + file.file_id + '?token=fresh',
@@ -456,10 +458,9 @@ class ExportTests(unittest.TestCase):
             result = self.export(MemoryStore([record('1'), record('2')]), client)
         self.assertEqual((result.exported, result.failed), (1, 1))
 
-    def test_expiry_after_fsync_filters_and_restages_without_state_changes(self):
+    def test_expiry_after_fsync_filters_and_marks_rejected_file_failed(self):
         now = [0]
         store = MemoryStore([record('1', status='exported', link_url='old', link_expires=2), record('2')])
-        before = replace(store.records[0])
         client = FakeClient({'1': [ResolvedLink('https://cdn.test/short', 'r', 'short.mp4', 1200)]})
         def slow_sync(fd):
             now[0] = 601
@@ -467,7 +468,13 @@ class ExportTests(unittest.TestCase):
         with patch('bunkrdl.export.time.time', side_effect=lambda: now[0]), patch('bunkrdl.export.os.fsync', side_effect=slow_sync):
             result = self.export(store, client, on_event=events.append)
         self.assertEqual((result.exported, result.failed), (1, 1))
-        self.assertEqual(store.records[0], before)
+        rejected = store.records[0]
+        self.assertEqual(rejected.status, 'failed')
+        self.assertIsNone(rejected.link_url)
+        self.assertIsNone(rejected.link_expires)
+        self.assertIn('10 分钟', rejected.last_error)
+        self.assertIn('重新生成下载链接', rejected.last_error)
+        self.assertEqual(store.records[1].status, 'exported')
         self.assertNotIn('/short', self.part(result, 'links.txt').read_text(encoding='utf-8'))
         self.assertTrue(any('10 分钟' in e.get('message', '') for e in events))
         message = next(e['message'] for e in events if '10 分钟' in e.get('message', ''))
@@ -598,19 +605,23 @@ class SingleLinkTests(unittest.TestCase):
 
     def test_pause_during_success_keeps_completed_link(self):
         resolve = self.client.resolve
-        def pause(record):
+        def pause(record, stop_event=None):
             self.stop.set()
-            return resolve(record)
+            return resolve(record, stop_event=stop_event)
         self.client.resolve = pause
         self.assertEqual(self.run_item().outcome, OK)
         self.assertEqual(self.store.records[0].status, 'exported')
         self.assertEqual(len(self.events), 1)
 
+    def test_generate_link_passes_the_stop_event_to_the_client(self):
+        self.assertEqual(self.run_item().outcome, OK)
+        self.assertIs(self.client.stop_events[-1], self.stop)
+
     def test_pause_during_transport_failure_is_interrupted_but_challenge_is_failed(self):
         for error, outcome in [(TransientError(), INTERRUPTED), (ChallengeRequired(), FAILED)]:
             with self.subTest(error=error):
                 self.stop.clear()
-                def pause(record):
+                def pause(record, stop_event=None):
                     self.stop.set()
                     raise error
                 self.client.resolve = pause

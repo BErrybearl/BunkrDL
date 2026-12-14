@@ -10,9 +10,10 @@ import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import patch
 
 from bunkrdl.models import FileRecord
-from bunkrdl.reconcile import reconcile
+from bunkrdl.reconcile import content_check, reconcile
 
 
 def record(file_id='1', name='原名.mp4', **fields):
@@ -26,6 +27,7 @@ def record(file_id='1', name='原名.mp4', **fields):
 class MemoryStore:
     def __init__(self, records):
         self.records = [replace(r) for r in records]
+        self.batches = []
 
     def list_files(self, album_id, status=None, kinds=None):
         return [replace(r) for r in self.records if r.album_id == album_id
@@ -34,6 +36,11 @@ class MemoryStore:
 
     def list_albums(self, include_hidden=False):
         return [SimpleNamespace(album_id=i) for i in dict.fromkeys(r.album_id for r in self.records)]
+
+    def update_files(self, updates):
+        self.batches.append(list(updates))
+        for album_id, file_id, fields in updates:
+            self.update_file(album_id, file_id, **fields)
 
     def update_file(self, album_id, file_id, **fields):
         row = next(r for r in self.records if r.album_id == album_id and r.file_id == file_id)
@@ -95,15 +102,33 @@ class ReconcileTests(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), b'')
                     path.unlink()
 
-    def test_known_size_maintenance_checked_through_first_4k(self):
-        for offset in (64, 4096 - len(b'maintenance')):
-            with self.subTest(offset=offset):
-                content = b'\x00\x00\x00\x18ftypisom' + b'x' * (offset - 12) + b'MAINTENANCE'
-                path = self.write('cdn-1.mp4', content)
-                result, _ = self.run_reconcile([record(size=len(content))])
-                self.assertEqual(result.mismatched, ['1'])
-                self.assertEqual(result.completed, [])
-                self.assertEqual(path.read_bytes(), content)
+    def test_media_payload_containing_maintenance_is_accepted(self):
+        for offset in (64, 4096 - len(b'MAINTENANCE')):
+            content = b'\x00\x00\x00\x18ftypisom' + b'x' * (offset - 12) + b'MAINTENANCE'
+            for size in (len(content), None):
+                with self.subTest(offset=offset, size=size):
+                    path = self.write('cdn-1.mp4', content)
+                    result, store = self.run_reconcile([record(size=size)])
+                    self.assertEqual(result.completed, ['1'])
+                    self.assertEqual(result.mismatched, [])
+                    self.assertEqual(store.records[0].status, 'done')
+                    Path(store.records[0].local_path).unlink(missing_ok=True)
+
+    def test_exif_text_containing_maintenance_is_accepted(self):
+        content = b'\xff\xd8\xff\xe1Exif\x00\x00XMP <dc:description>maintenance</dc:description>'
+        self.write('photo.jpg', content)
+        row = replace(record(name='photo.jpg', cdn_name=None, size=None), kind='image')
+        result, store = self.run_reconcile([row])
+        self.assertEqual(result.completed, ['1'])
+        self.assertEqual(store.records[0].status, 'done')
+
+    def test_plain_maintenance_text_without_media_signature_is_rejected(self):
+        content = b'Server under maintenance, please retry later'
+        self.write('cdn-1.mp4', content)
+        result, store = self.run_reconcile([record(size=None)])
+        self.assertEqual(result.mismatched, ['1'])
+        self.assertEqual(result.completed, [])
+        self.assertEqual(store.records[0].status, 'pending')
 
     def test_known_size_bom_html_rejected_for_unknown_extension(self):
         content = b'\xef\xbb\xbf \n<HTML><body>placeholder</body></html>'
@@ -251,15 +276,105 @@ class ReconcileTests(unittest.TestCase):
         self.assertFalse(reserved.exists())
         self.assertEqual(Path(store.records[0].local_path).name, '原名 (2).mp4')
 
-    def test_unknown_size_avi_maintenance_or_html_never_completes(self):
-        for data in (b'<h1>Server under maintenance</h1>',
-                     b'RIFFxxxxAVI ' + b' ' * 2000 + b'MAINTENANCE'):
-            with self.subTest(data=data[:30]):
-                self.write('cdn-1.mp4', data)
-                result, store = self.run_reconcile([record(name='movie.avi', size=None)])
-                self.assertEqual(result.completed, [])
+    def test_unknown_size_other_kind_error_pages_never_complete(self):
+        for content in (b'{"error":"signature expired"}', b'Error: file not found',
+                        b'Access denied', b'{"message":"expired"}'):
+            with self.subTest(content=content):
+                self.write('data.bin', content)
+                row = replace(record(name='data.bin', cdn_name=None, size=None), kind='other')
+                result, _ = self.run_reconcile([row])
                 self.assertEqual(result.mismatched, ['1'])
-                self.assertNotEqual(store.records[0].status, 'done')
+                self.assertEqual(result.completed, [])
+                self.assertEqual(result.requeued, ['1'])
+
+    def test_unknown_size_normal_other_payload_stays_unverified(self):
+        self.write('data.bin', b'{"title":"example"}')
+        row = replace(record(name='data.bin', cdn_name=None, size=None), kind='other')
+        result, _ = self.run_reconcile([row])
+        self.assertEqual(result.unverified, ['1'])
+        self.assertEqual(result.mismatched, [])
+
+    def test_heic_and_avif_brand_variants_are_accepted(self):
+        cases = {'.heic': (b'heix', b'hevc', b'mif1', b'msf1'),
+                 '.avif': (b'avis', b'mif1', b'msf1')}
+        for ext, brands in cases.items():
+            for brand in brands:
+                with self.subTest(ext=ext, brand=brand):
+                    content = b'xxxxftyp' + brand + b'payload'
+                    source = self.write('media' + ext, content)
+                    result, store = self.run_reconcile([
+                        record(name='media' + ext, cdn_name='media' + ext, size=None)])
+                    self.assertEqual(result.completed, ['1'])
+                    self.assertEqual(store.records[0].status, 'done')
+                    source.write_bytes(b'xxxxftypnope')
+                    result, _ = self.run_reconcile([
+                        record(name='media' + ext, cdn_name='media' + ext, size=None)])
+                    self.assertEqual(result.mismatched, ['1'])
+                    source.unlink()
+
+    def test_unknown_size_avi_maintenance_is_valid_but_html_page_is_not(self):
+        data = b'RIFFxxxxAVI ' + b' ' * 2000 + b'MAINTENANCE'
+        self.write('cdn-1.mp4', data)
+        result, store = self.run_reconcile([record(name='movie.avi', size=None)])
+        self.assertEqual(result.completed, ['1'])
+        self.assertEqual(store.records[0].status, 'done')
+        (self.folder / 'movie.avi').unlink()
+        self.write('cdn-1.mp4', b'<h1>Server under maintenance</h1>')
+        result, store = self.run_reconcile([record(name='movie.avi', size=None)])
+        self.assertEqual(result.completed, [])
+        self.assertEqual(result.mismatched, ['1'])
+        self.assertNotEqual(store.records[0].status, 'done')
+
+    def test_per_file_oserror_does_not_abort_the_album(self):
+        self.write('cdn-1.mp4')
+        self.write('cdn-2.mp4')
+        real_check = content_check
+
+        def flaky(path, record):
+            if path.name == 'cdn-2.mp4':
+                raise PermissionError('denied')
+            return real_check(path, record)
+
+        with patch('bunkrdl.reconcile.content_check', side_effect=flaky):
+            result, store = self.run_reconcile([record('1'), record('2', '二.mp4')])
+        self.assertEqual(result.completed, ['1'])
+        self.assertEqual(result.mismatched, ['2'])
+        self.assertEqual(result.requeued, ['2'])
+        self.assertEqual((store.records[0].status, store.records[1].status),
+                         ('done', 'pending'))
+
+    def test_rename_oserror_is_recorded_and_skipped(self):
+        self.write('cdn-1.mp4')
+        self.write('cdn-2.mp4')
+        real_rename = Path.rename
+
+        def flaky(path, target):
+            if path.name == 'cdn-2.mp4':
+                raise PermissionError('denied')
+            return real_rename(path, target)
+
+        with patch('bunkrdl.reconcile.os.name', 'nt'), \
+                patch.object(Path, 'rename', flaky):
+            result, store = self.run_reconcile([record('1'), record('2', '二.mp4')])
+        self.assertEqual(result.completed, ['1'])
+        self.assertEqual(result.mismatched, ['2'])
+        self.assertEqual(result.requeued, ['2'])
+        self.assertEqual(store.records[1].last_error, '文件无法访问或重命名失败')
+
+    def test_all_record_updates_are_committed_in_one_batch(self):
+        rows = [record('1', '一.mp4', cdn_name=None, status='pending'),
+                record('2', '二.mp4', cdn_name=None, status='pending')]
+        result, store = self.run_reconcile(rows)
+        self.assertEqual(result.missing, ['1', '2'])
+        self.assertEqual(result.requeued, ['1', '2'])
+        self.assertEqual(len(store.batches), 1)
+        self.assertEqual(len(store.batches[0]), 2)
+
+    def test_folder_is_scanned_once_without_a_second_iterdir(self):
+        self.write('cdn-1.mp4')
+        with patch('pathlib.Path.iterdir', side_effect=AssertionError('iterdir used')):
+            result, _ = self.run_reconcile([record()])
+        self.assertEqual(result.completed, ['1'])
 
     def test_avi_markup_fragment_is_payload_not_a_page(self):
         # Only an HTML *prefix* marks a page; tags inside a payload do not.

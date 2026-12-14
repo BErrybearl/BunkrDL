@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import tomllib
@@ -23,21 +24,25 @@ _ENDPOINTS = {"api_url", "sign_url"}
 EDITABLE_CONFIG_KEYS = frozenset({"download_root", "domains", *_INTEGER_LIMITS,
                                   *_POSITIVE_NUMBERS, *_ENDPOINTS})
 _SAVE_LOCK = threading.Lock()
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+\Z")
 
 
 def default_home() -> Path:
     """Data directory: ``$BUNKRDL_HOME``, else ``~/.bunkrdl``.
 
-    Compatibility: if ``~/.bunkrdl`` does not exist but the legacy
-    ``~/.workhub/bunkrdl`` does, the legacy directory is kept in use (never
-    moved or modified), so an existing state database is not disturbed.
+    Compatibility: when the new directory has neither ``state.db`` nor
+    ``config.toml`` and the legacy ``~/.workhub/bunkrdl`` is a directory, the
+    legacy directory is kept in use (never moved or modified), so an existing
+    state database is not abandoned just because an empty directory appeared.
     """
     env = os.environ.get("BUNKRDL_HOME")
     if env:
         return Path(env).expanduser()
     new = Path.home() / ".bunkrdl"
     legacy = Path.home() / ".workhub" / "bunkrdl"
-    if not new.exists() and legacy.is_dir():
+    # An empty new directory must not silently abandon a legacy state database.
+    if (not (new / "state.db").exists() and not (new / "config.toml").exists()
+            and legacy.is_dir()):
         return legacy
     return new
 
@@ -83,9 +88,10 @@ class Config:
     ratelimit_cooldown_max: float = 900.0  # ceiling of the exponential backoff
     ratelimit_pause_after: int = 4  # consecutive rate-limited files before pausing all
 
-    # Paths
-    state_db: str = str(default_home() / "state.db")
-    download_root: str = str(Path.home() / "Downloads" / "bunkr")
+    # Paths; factories are evaluated per instance, so a changed BUNKRDL_HOME applies.
+    state_db: str = field(default_factory=lambda: str(default_home() / "state.db"))
+    download_root: str = field(
+        default_factory=lambda: str(Path.home() / "Downloads" / "bunkr"))
 
     # Web
     web_host: str = "127.0.0.1"
@@ -149,6 +155,11 @@ def _validate_overrides(updates):
             raise ValueError(f"{key} 必须是非空字符串")
 
 
+def _toml_key(key):
+    """Write simple names as bare keys; quote everything else (e.g. dotted keys)."""
+    return key if _BARE_KEY.match(key) else _toml_string(key)
+
+
 def _toml_string(value):
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
@@ -180,8 +191,16 @@ def save_config_overrides(updates: dict, path=None) -> Config:
         except FileNotFoundError:
             data = {}
         data.update(updates)
+        # Keep only genuine deviations from the defaults: persisting a value that
+        # currently equals the default would freeze it when a later release
+        # changes that default (for example read_timeout 30 -> 60).
+        defaults = Config()
+        for key in list(data):
+            if hasattr(defaults, key) and getattr(defaults, key) == data[key]:
+                del data[key]
         try:
-            content = "".join(f"{_toml_string(k)} = {_toml_value(v)}\n" for k, v in data.items()).encode("utf-8")
+            content = "".join(f"{_toml_key(k)} = {_toml_value(v)}\n"
+                              for k, v in data.items()).encode("utf-8")
         except UnicodeEncodeError as error:
             raise ValueError("配置包含无法写入 TOML 的 Unicode 字符") from error
 
