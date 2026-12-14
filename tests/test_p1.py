@@ -160,7 +160,7 @@ class PausePersistenceTests(TemporaryStoreCase):
         q.enqueue('abc', ['1', '2', '3'], 'download')
         for count, file_id in enumerate(('1', '2'), 1):
             self.ops.wait_calls(count)
-            self.ops.finish('abc', file_id, ItemResult(FAILED, 'not_found', '文件不存在'))
+            self.ops.finish('abc', file_id, ItemResult(FAILED, 'transient', '网络不稳定'))
         with q._wake:
             self.assertTrue(q._wake.wait_for(lambda: q.snapshot()['paused'], 2))
         self.assertEqual(q.snapshot()['consecutive_failures'], 2)
