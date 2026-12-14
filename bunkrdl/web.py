@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import messages
-from .config import (EDITABLE_CONFIG_KEYS, _validate_overrides, config_path,
+from .config import (Config, EDITABLE_CONFIG_KEYS, _validate_overrides, config_path,
                      load_config, save_config_overrides)
 from .models import Album, BunkrError, ChallengeRequired, JobBusy, RateLimited, STATUSES
 from .names import unique_names
@@ -43,8 +43,10 @@ _KEEPALIVE_PING = 10.0
 # 超大正文只丢弃开头这一小段再关连接，绝不把几 GB 的请求体读完。
 _DRAIN_LIMIT = 1048576
 _DRAIN_GRACE = 1.0
-# 同时处理的连接上限，防止本机端口被大量连接耗尽。
+# 同时处理的普通 HTTP 连接上限，防止本机端口被大量连接耗尽。
 _MAX_CONNECTIONS = 32
+# 保持页面打开的 SSE 长连接单独计数，避免多标签页占满普通请求槽位。
+_MAX_SSE_CONNECTIONS = 16
 _SLOT_WAIT = 20.0
 # 分页与搜索的合理上界：避免明显越界的参数打到数据库。
 _MAX_PAGE = 100000
@@ -268,6 +270,9 @@ def _album_query(params):
     search = single("q", "")
     sort_by = single("sort", "")
     sort_dir = single("dir", "1")
+    reason = single("reason")
+    if reason is not None and len(reason) > _MAX_SEARCH:
+        raise ValueError(f"reason 最多 {_MAX_SEARCH} 个字符")
     if not re.fullmatch(r"[1-9][0-9]*", page) or int(page) > _MAX_PAGE:
         raise ValueError(f"page 须为 1 至 {_MAX_PAGE} 的整数")
     if not re.fullmatch(r"[1-9][0-9]*", page_size) or int(page_size) > 500:
@@ -281,7 +286,8 @@ def _album_query(params):
     if sort_dir not in ("1", "-1"):
         raise ValueError("dir 须为 1 或 -1")
     return {"page": int(page), "page_size": int(page_size), "filter_by": filter_by,
-            "search": search, "sort_by": sort_by, "sort_dir": int(sort_dir)}
+            "search": search, "sort_by": sort_by, "sort_dir": int(sort_dir),
+            "reason": reason}
 
 
 def make_server(config, store=None, host=None, port=None):
@@ -411,7 +417,88 @@ def make_server(config, store=None, host=None, port=None):
         data = {key: getattr(config, key) for key in sorted(EDITABLE_CONFIG_KEYS)}
         data["config_path"] = str(config_path())
         data["state_db"] = str(config.state_db)
+        # 前端据此区分“已覆盖的设置”和“默认值”。
+        data["defaults"] = {key: getattr(Config(), key) for key in sorted(EDITABLE_CONFIG_KEYS)}
         return data
+
+    def album_title(ident):
+        getter = getattr(store, "get_album_meta", None)
+        if callable(getter):
+            try:
+                meta = getter(ident)
+            except Exception:
+                meta = None
+            if isinstance(meta, dict):
+                return meta.get("title")
+            if meta is not None:
+                return getattr(meta, "title", None)
+        album = store.get_album(ident)
+        return album.title if album is not None else None
+
+    def file_name(ident, file_id):
+        getter = getattr(store, "get_file", None)
+        if callable(getter):
+            try:
+                record = getter(ident, file_id)
+            except Exception:
+                record = None
+            if record is not None:
+                return record.name
+        try:
+            records = store.list_files(ident)
+        except Exception:
+            records = []
+        record = next((r for r in records if r.file_id == file_id), None)
+        return record.name if record is not None else file_id
+
+    def queue_items(limit=200):
+        """Queue rows with album title and file name filled for the page."""
+        getter = getattr(coordinator, "list_queue", None)
+        if callable(getter):
+            rows = getter(limit=limit)
+        else:
+            rows = store.list_work_items()
+        if isinstance(rows, dict):
+            rows = rows.get("items") or []
+        rows = list(rows or [])[:limit]
+        titles, names = {}, {}
+        items = []
+        for row in rows:
+            if is_dataclass(row) and not isinstance(row, type):
+                data = asdict(row)
+            elif isinstance(row, dict):
+                data = dict(row)
+            else:
+                continue
+            ident = data.get("album_id")
+            file_id = data.get("file_id")
+            if not data.get("album_title") and ident:
+                if ident not in titles:
+                    titles[ident] = album_title(ident)
+                data["album_title"] = titles[ident] or ident
+            if not data.get("name") and ident and file_id:
+                key = (ident, file_id)
+                if key not in names:
+                    names[key] = file_name(ident, file_id)
+                data["name"] = names[key]
+            items.append(data)
+        return items
+
+    def queued_work():
+        """Queued work rows, accepting the older store without a states argument."""
+        try:
+            rows = store.list_work_items("queued")
+        except TypeError:
+            rows = store.list_work_items()
+        return [row for row in rows if getattr(row, "state", "queued") == "queued"]
+
+    def prune_failures(ident, ids):
+        prune = getattr(coordinator, "prune_failure", None)
+        if callable(prune):
+            prune(ident, list(ids))
+
+    def host_health_snapshot():
+        return coordinator.snapshot().get("host_health") or {}
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -472,7 +559,12 @@ def make_server(config, store=None, host=None, port=None):
             return True
 
         def parse_request(self):
-            return super().parse_request() and self.safe_request()
+            if not super().parse_request():
+                return False
+            # 槽位要等请求行解析完才知道是不是 SSE 保活连接。
+            if not self._counted and not self.acquire_request_slot():
+                return False
+            return self.safe_request()
 
         def handle_expect_100(self):
             # 在允许客户端发送正文前校验请求头。
@@ -539,18 +631,36 @@ def make_server(config, store=None, host=None, port=None):
 
         def setup(self):
             self._counted = False
+            self._slot_kind = None
+            self._entered = False
             super().setup()
-            if not server.acquire_slot():
+            # 连接登记与在途计数先做好，异常请求也要能正常收尾。
+            self._entered = True
+            server.add_connection(self.connection)
+            server.enter()
+
+        def is_keepalive_request(self):
+            try:
+                return unquote(urlsplit(self.path).path) == "/api/keepalive"
+            except (AttributeError, TypeError, ValueError):
+                return False
+
+        def acquire_request_slot(self):
+            # 保活长连接使用独立槽位，不和普通 API 请求抢并发名额。
+            keepalive = self.is_keepalive_request()
+            acquired = (server.acquire_sse_slot() if keepalive
+                        else server.acquire_slot())
+            if not acquired:
                 # 并发名额排队超时：直接断开，不占着处理线程。
                 self.close_connection = True
                 try:
                     self.connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                return
+                return False
             self._counted = True
-            server.connections.add(self.connection)
-            server.enter()
+            self._slot_kind = "sse" if keepalive else "http"
+            return True
 
         def finish(self):
             try:
@@ -558,8 +668,13 @@ def make_server(config, store=None, host=None, port=None):
             finally:
                 if self._counted:
                     self._counted = False
-                    server.connections.discard(self.connection)
-                    server.slots.release()
+                    if self._slot_kind == "sse":
+                        server.sse_slots.release()
+                    else:
+                        server.slots.release()
+                if self._entered:
+                    self._entered = False
+                    server.discard_connection(self.connection)
                     server.leave()
 
         def do_GET(self):
@@ -580,6 +695,10 @@ def make_server(config, store=None, host=None, port=None):
                 elif path == "/api/settings":
                     server.touch_activity()
                     self.send_data(200, settings_payload())
+                elif path == "/api/queue":
+                    server.touch_activity()
+                    items = queue_items()
+                    self.send_data(200, {"items": items, "total": len(items)})
                 else:
                     server.touch_activity()
                     match = re.fullmatch(r"/api/albums/([A-Za-z0-9_-]+)", path)
@@ -636,6 +755,8 @@ def make_server(config, store=None, host=None, port=None):
             since = self.since()
             snap = coordinator.snapshot()
             batch = coordinator.events(since)
+            gate = snap.get("gate") or {}
+            cooling = bool(gate.get("cooling")) if isinstance(gate, dict) else False
             albums = []
             for summary in store.list_albums():
                 counts = summary.counts
@@ -643,14 +764,19 @@ def make_server(config, store=None, host=None, port=None):
                 active = any(a["album_id"] == summary.album_id for a in snap["active"])
                 queued = snap["queued_by_album"].get(summary.album_id, 0)
                 status = ("进行中" if active else "已暂停" if snap["paused"] and queued else
+                          "冷却中" if cooling and queued and not snap["paused"] else
                           "排队中" if queued else "有失败" if counts.get("failed", 0) else
                           "已完成" if total and counts.get("done", 0) == total else "未完成")
                 albums.append({"id": summary.album_id, "album_id": summary.album_id,
                                "title": summary.title, "total": total, "status": status,
                                "percent": round(counts.get("done", 0) * 100 / total) if total else 0,
                                "failed": counts.get("failed", 0), "queued": queued})
-            self.send_data(200, {"snapshot": snap, "events": batch["events"],
-                                 "next": batch["next"], "albums": albums})
+            payload = {"snapshot": snap, "events": batch["events"],
+                       "next": batch["next"], "albums": albums}
+            for key in ("gate", "host_health", "deferred"):
+                if key in snap:
+                    payload[key] = snap[key]
+            self.send_data(200, payload)
 
         def album_detail(self, ident, params):
             header = album_header(ident)
@@ -659,8 +785,20 @@ def make_server(config, store=None, host=None, port=None):
                 return
             title, url = header
             query = _album_query(params)
+            reason = query["reason"] if query["filter_by"] == "failed" else None
             records = None
-            if hasattr(store, "query_files") and hasattr(store, "album_counts"):
+            if reason:
+                # 错误原因是展示层中文，数据库存的是原文：先取出失败文件再按原因过滤。
+                all_records = store.list_files(ident)
+                records = all_records
+                matched = [record for record in all_records
+                           if record.status == "failed" and _file_error(record.last_error) == reason]
+                result = _fallback_query(matched, query["filter_by"], query["search"],
+                                         query["sort_by"], query["sort_dir"],
+                                         query["page"], query["page_size"])
+                counts = {status: sum(r.status == status for r in all_records) for status in STATUSES}
+                total = len(all_records)
+            elif hasattr(store, "query_files") and hasattr(store, "album_counts"):
                 result = store.query_files(ident, filter_by=query["filter_by"], search=query["search"],
                                            sort_by=query["sort_by"], sort_dir=query["sort_dir"],
                                            page=query["page"], page_size=query["page_size"])
@@ -733,6 +871,7 @@ def make_server(config, store=None, host=None, port=None):
             return chunks
 
         def do_POST(self):
+            server.touch_activity()
             try:
                 if self.headers.get("Transfer-Encoding"):
                     self.close_connection = True
@@ -876,32 +1015,79 @@ def make_server(config, store=None, host=None, port=None):
                     previous[key] = lanes[lane]["setting"]
                     if key in payload or getattr(config, key) != values[key]:
                         concurrency[lane] = values[key]
-                applied = []
-                runtime_applied = False
-                try:
-                    if callable(apply):
-                        # 保留未提交的通道在队列页面单独设置的并发数。
-                        effective = values | previous
-                        effective.update({f"{lane}_concurrency": value for lane, value in concurrency.items()})
-                        apply(replace(config, **effective))
-                        runtime_applied = True
-                    else:
-                        for lane, value in concurrency.items():
-                            coordinator.set_concurrency(lane, value)
-                            applied.append(lane)
-                    save_config_overrides(payload, path)
-                except Exception:
-                    if runtime_applied:
-                        apply(replace(config, **previous))
-                    for lane in reversed(applied):
-                        coordinator.set_concurrency(lane, previous[f"{lane}_concurrency"])
-                    raise
+                # 先持久化：写 TOML 失败时运行期配置完全不变，无需回滚。
+                save_config_overrides(payload, path)
+                effective = values | previous
+                # 保留未提交的通道在队列页面单独设置的并发数。
+                effective.update({f"{lane}_concurrency": value
+                                  for lane, value in concurrency.items()})
+                if callable(apply):
+                    apply(replace(config, **effective))
+                else:
+                    for lane, value in concurrency.items():
+                        coordinator.set_concurrency(lane, value)
                 for key, value in values.items():
                     setattr(config, key, value)
                 return {"settings": settings_payload(), "message": "已保存设置"}
 
             # 持有调度器的写锁，串行更新配置文件和运行态。
             self.send_data(200, coordinator.mutate(save))
+
+        def clear_hosts_route(self, body):
+            host = body.get("host")
+            if host is not None and not isinstance(host, str):
+                raise ValueError("host 须为字符串或不传")
+            if isinstance(host, str):
+                host = host.strip() or None
+            clearer = getattr(coordinator, "clear_host_health", None)
+            if callable(clearer):
+                result = clearer(host)
+                health = result if isinstance(result, dict) else host_health_snapshot()
+            else:
+                from .downloader import clear_host_health
+                clear_host_health(host)
+                health = host_health_snapshot()
+            self.send_data(200, {"ok": True, "host_health": health})
+
+        def cancel_queue_route(self, body):
+            cancel_all = body.get("all", False)
+            album_id = body.get("album_id")
+            if not isinstance(cancel_all, bool) or (cancel_all and album_id is not None):
+                raise ValueError("all 须为布尔值，且不能同时指定 album_id")
+            if album_id is not None and (not isinstance(album_id, str) or not album_id.strip()):
+                raise ValueError("album_id 须为非空字符串")
+            if not cancel_all and album_id is None:
+                raise ValueError("请指定 all 或 album_id")
+            work = queued_work()
+            if album_id is not None:
+                album_id = album_id.strip()
+                work = [item for item in work if item.album_id == album_id]
+            groups = {}
+            for item in work:
+                groups.setdefault(item.album_id, []).append(item.file_id)
+            cancelled = 0
+            for ident, ids in groups.items():
+                cancelled += coordinator.cancel_queued(ident, ids)
+            message = (f"已取消 {cancelled} 个排队中的文件" if cancelled
+                       else "当前没有排队中的文件")
+            self.send_data(200, {"cancelled": cancelled, "message": message})
+
+        def dismiss_pause_route(self):
+            dismiss = getattr(coordinator, "dismiss_auto_pause", None)
+            if callable(dismiss):
+                state = dismiss()
+                if not isinstance(state, dict):
+                    state = coordinator.snapshot()
+            else:
+                snap = coordinator.snapshot()
+                # 旧调度器没有清除自动暂停的接口：只在没有排队项时恢复。
+                if snap.get("paused") and snap.get("queued", 0) == 0:
+                    state = coordinator.resume_all()
+                else:
+                    state = snap
+            if not isinstance(state, dict):
+                state = coordinator.snapshot()
+            self.send_data(200, {"state": state})
 
         def shutdown_route(self):
             # 关闭时不再保留本次连接，响应头直接声明 close。
@@ -916,11 +1102,7 @@ def make_server(config, store=None, host=None, port=None):
                 except Exception:
                     pass
                 # 先让长连接读到 EOF，否则关闭时要逐个等它们 30 秒超时。
-                for connection in list(server.connections):
-                    try:
-                        connection.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                server.close_connections()
                 try:
                     server.shutdown()
                 except Exception:
@@ -960,6 +1142,15 @@ def make_server(config, store=None, host=None, port=None):
                 return
             if path == "/api/settings":
                 self.save_settings_route(body)
+                return
+            if path == "/api/hosts/clear":
+                self.clear_hosts_route(body)
+                return
+            if path == "/api/queue/cancel":
+                self.cancel_queue_route(body)
+                return
+            if path == "/api/queue/dismiss-pause":
+                self.dismiss_pause_route()
                 return
             if path == "/api/server/shutdown":
                 self.shutdown_route()
@@ -1033,6 +1224,7 @@ def make_server(config, store=None, host=None, port=None):
                     store.set_album_hidden(ident, True)
                     return cancelled
                 cancelled = coordinator.mutate(remove)
+                prune_failures(ident, [record.file_id for record in store.list_files(ident)])
                 self.send_data(200, {"cancelled": cancelled, "message": "已从列表移除，保留文件与记录"})
             elif op == "open-folder":
                 coordinator.mutate(lambda: flows.open_folder(flows.album_dest(config, album, store=store)))
@@ -1059,6 +1251,7 @@ def make_server(config, store=None, host=None, port=None):
                 ids = self.mutable_ids(body, ident)
                 updated = coordinator.mutate(lambda: flows.hand_back(store, ident, ids),
                                              file_keys=[(ident, i) for i in ids])
+                prune_failures(ident, ids)
                 self.send_data(200, {"updated": updated})
             elif op in ("skip", "mark-done"):
                 ids = self.mutable_ids(body, ident, require_path=op == "mark-done")
@@ -1070,6 +1263,7 @@ def make_server(config, store=None, host=None, port=None):
                     store.update_files([(ident, i, {"status": "skipped", "last_error": None}) for i in ids])
                     return len(ids)
                 updated = coordinator.mutate(change, file_keys=[(ident, i) for i in ids])
+                prune_failures(ident, ids)
                 self.send_data(200, {"updated": updated})
             else:
                 self.send_data(404, {"error": "地址不存在"})
@@ -1084,11 +1278,14 @@ def make_server(config, store=None, host=None, port=None):
             self._closed = False
             # 活动连接的登记表，关闭服务时用来主动断开空闲长连接。
             self.connections = set()
+            self._conn_lock = threading.Lock()
             # 在途请求计数与等待条件：关闭时先等在途请求归零，再关调度器和库。
             self._idle = threading.Condition()
             self._inflight = 0
             # 处理并发上限，防止大量连接把处理线程和内存吃满。
             self.slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+            # 保活 SSE 连接单独限流，不与普通 API 请求争用槽位。
+            self.sse_slots = threading.BoundedSemaphore(_MAX_SSE_CONNECTIONS)
             # 网页保活与空闲自动退出状态。
             self._activity_lock = threading.Lock()
             self._active_clients = 0
@@ -1104,6 +1301,26 @@ def make_server(config, store=None, host=None, port=None):
             with self._activity_lock:
                 self._active_clients += 1
                 self._seen_client = True
+
+        def add_connection(self, connection):
+            with self._conn_lock:
+                self.connections.add(connection)
+
+        def discard_connection(self, connection):
+            with self._conn_lock:
+                self.connections.discard(connection)
+
+        def connection_snapshot(self):
+            with self._conn_lock:
+                return list(self.connections)
+
+        def close_connections(self):
+            """Shut every tracked connection down; used by both exit paths."""
+            for connection in self.connection_snapshot():
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
         def client_disconnected(self):
             with self._activity_lock:
@@ -1131,12 +1348,20 @@ def make_server(config, store=None, host=None, port=None):
             with self._activity_lock:
                 if self._active_clients > 0:
                     return False
-                if self.has_active_work():
+                # 有请求正在处理时不能退出；在途计数在调度器锁之外读取。
+                with self._idle:
+                    if self._inflight > 0:
+                        return False
+                seen = self._seen_client
+                idle_since = self._last_empty_at
+            # has_active_work 会取调度器锁，必须在活动锁之外调用。
+            if self.has_active_work():
+                with self._activity_lock:
                     self._last_empty_at = current
-                    return False
-                if not self._seen_client:
-                    return (current - self._started_at) >= max(idle_timeout, startup_grace)
-                return (current - self._last_empty_at) >= idle_timeout
+                return False
+            if not seen:
+                return (current - self._started_at) >= max(idle_timeout, startup_grace)
+            return (current - idle_since) >= idle_timeout
 
         def start_idle_watchdog(self, *, idle_timeout, startup_grace=60.0, poll_interval=1.0):
             if idle_timeout <= 0:
@@ -1147,11 +1372,11 @@ def make_server(config, store=None, host=None, port=None):
                 while not self.idle_stop.wait(interval):
                     if self.should_idle_shutdown(idle_timeout=idle_timeout, startup_grace=startup_grace):
                         self.idle_stop.set()
-                        for connection in list(self.connections):
-                            try:
-                                connection.shutdown(socket.SHUT_RDWR)
-                            except OSError:
-                                pass
+                        try:
+                            coordinator.pause_all()
+                        except Exception:
+                            pass
+                        self.close_connections()
                         try:
                             self.shutdown()
                         except Exception:
@@ -1164,6 +1389,9 @@ def make_server(config, store=None, host=None, port=None):
 
         def acquire_slot(self):
             return self.slots.acquire(timeout=_SLOT_WAIT)
+
+        def acquire_sse_slot(self):
+            return self.sse_slots.acquire(timeout=_SLOT_WAIT)
 
         def enter(self):
             with self._idle:
@@ -1199,11 +1427,7 @@ def make_server(config, store=None, host=None, port=None):
                 # 先关监听套接字，再断开空闲长连接，最后限时等在途请求收尾；
                 # daemon 处理线程不会被无限等待。
                 socketserver.TCPServer.server_close(self)
-                for connection in list(self.connections):
-                    try:
-                        connection.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                self.close_connections()
                 self.wait_inflight(_CLOSE_GRACE)
                 coordinator.close()
                 if owned:

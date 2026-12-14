@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import os
-import socket
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -19,6 +20,27 @@ DEFAULT_URL = 'http://127.0.0.1:8766/'
 OPEN_DELAY = .15
 DEFAULT_IDLE_TIMEOUT = 20.0
 STARTUP_IDLE_GRACE = 60.0
+# 单实例锁冲突时，另一个进程可能刚拿到锁、还没写完端点文件。
+ENDPOINT_RETRIES = 10
+ENDPOINT_RETRY_DELAY = 0.2
+
+
+def _is_bunkrdl_service(port):
+    """GET /api/settings：端口上确实是本机 BunkrDL 服务而非其他进程。"""
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
+    try:
+        connection.request('GET', '/api/settings',
+                           headers={'Host': f'127.0.0.1:{port}'})
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(65536).decode('utf-8'))
+        return (isinstance(data, dict) and isinstance(data.get('state_db'), str)
+                and isinstance(data.get('config_path'), str))
+    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
 
 
 def default_idle_timeout():
@@ -99,18 +121,28 @@ class AppInstance:
             encoding='utf-8')
 
     def existing_url(self):
-        """已有实例在跑就返回它的地址；端点缺失、过期或连不上返回 None。"""
+        """已有实例在跑就返回它的地址；端点缺失、过期或不是本服务返回 None。"""
         try:
             data = json.loads(self.endpoint.read_text(encoding='utf-8'))
             port = data['port']
             if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
                 return None
             url = data.get('url') or f'http://127.0.0.1:{port}/'
-            with socket.create_connection(('127.0.0.1', port), timeout=1):
-                pass
+            if not _is_bunkrdl_service(port):
+                return None
             return url
         except (OSError, ValueError, KeyError, TypeError):
             return None
+
+    def wait_existing_url(self, *, retries=ENDPOINT_RETRIES, delay=ENDPOINT_RETRY_DELAY):
+        """短暂重试：竞争进程可能刚拿到锁，端点文件还没写入。"""
+        for attempt in range(max(1, retries)):
+            url = self.existing_url()
+            if url:
+                return url
+            if attempt + 1 < retries:
+                time.sleep(delay)
+        return None
 
     def close(self):
         if self.lock.handle is None:
@@ -129,7 +161,7 @@ def run(config, *, open_browser=True, opener=None, factory=None):
     try:
         instance.acquire()
     except JobBusy:
-        url = instance.existing_url()
+        url = instance.wait_existing_url()
         if url:
             opener(url)
         else:
