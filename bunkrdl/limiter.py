@@ -39,26 +39,33 @@ class RequestThrottle:
         self.interval = _seconds(interval)
         self.clock, self.sleep = clock, sleep
         self._lock = threading.Lock()
-        self._last = None
+        # One timeline per host; None uses the default global bucket "".
+        self._last = {}
 
     def set_interval(self, interval):
         with self._lock:
             self.interval = _seconds(interval)
 
-    def acquire(self, stop_event=None) -> bool:
+    def acquire(self, stop_event=None, *, host=None) -> bool:
+        bucket = host or ""
         while True:
             if stop_event is not None and stop_event.is_set():
                 return False
             with self._lock:
                 now = self.clock()
-                delay = 0 if self._last is None else self._last + self.interval - now
+                last = self._last.get(bucket)
+                delay = 0 if last is None else last + self.interval - now
                 if delay <= 0:
                     if stop_event is not None and stop_event.is_set():
                         return False
-                    self._last = now
+                    self._last[bucket] = now
                     return True
             # Cancellation must not reserve a future request start.
-            self.sleep(min(delay, 0.05))
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    return False
+            else:
+                self.sleep(delay)
 
 
 class RateLimitGate:
@@ -90,6 +97,11 @@ class RateLimitGate:
         self.until = 0.0
         self.streak = 0
         self.probe = False
+        # Wall-clock high-water mark: a backward jump must not turn a stored
+        # deadline into an endless cooldown. The bound keeps a sane long
+        # Retry-After while capping rollback damage (at least one hour).
+        self._rollback_bound = max(self.cap, 3600.0)
+        self._seen = None
         # Bumped whenever the streak is reset on purpose (user continue). A
         # rate-limit result produced before that must not add to the new streak.
         self.epoch = 0
@@ -105,11 +117,33 @@ class RateLimitGate:
         with self._lock:
             self.pause_after = value
 
+    def _now(self):
+        """Read the wall clock, clamping the deadline after a backward jump."""
+        now = self.clock()
+        if self._seen is None:
+            self._seen = now
+        elif now < self._seen:
+            self._seen = now
+            if self.until > now:
+                self.until = min(self.until, now + self._rollback_bound)
+        else:
+            self._seen = now
+        return now
+
+    def _clamp_deadline(self, deadline, now):
+        if deadline > now + self._rollback_bound:
+            return now + self._rollback_bound
+        return deadline
+
     def load(self):
         with self._lock:
-            self.until = max(self.until, _seconds(self.store.get_meta(self.DEADLINE)))
-            legacy = max(_seconds(self.store.get_meta(key)) for key in self.LEGACY_DEADLINES)
-            folded = legacy > self.clock()
+            now = self._now()
+            stored_deadline = self._clamp_deadline(
+                _seconds(self.store.get_meta(self.DEADLINE)), now)
+            self.until = max(self.until, stored_deadline)
+            legacy = self._clamp_deadline(
+                max(_seconds(self.store.get_meta(key)) for key in self.LEGACY_DEADLINES), now)
+            folded = legacy > now
             if folded:
                 self.until = max(self.until, legacy)
             self.streak = int(_seconds(self.store.get_meta(self.STREAK)))
@@ -128,12 +162,12 @@ class RateLimitGate:
 
     def cooling(self):
         with self._lock:
-            return self.until > self.clock()
+            return self.until > self._now()
 
     def allows(self, running):
         """Whether another file may start while ``running`` files are active."""
         with self._lock:
-            if self.until > self.clock():
+            if self.until > self._now():
                 return False
             return not (self.probe and running)
 
@@ -157,7 +191,7 @@ class RateLimitGate:
         four and trip the automatic pause.
         """
         with self._lock:
-            now = self.clock()
+            now = self._now()
             wait = self.delay(retry_after)
             stale = epoch is not None and epoch < self.epoch
             if not stale:
@@ -178,7 +212,7 @@ class RateLimitGate:
         single probe file, so the gate stays in probe mode until then.
         """
         with self._lock:
-            state = (0, self.until > self.clock())
+            state = (0, self.until > self._now())
             if state == (self.streak, self.probe):
                 return
             self.streak, self.probe = state
@@ -189,7 +223,7 @@ class RateLimitGate:
     def failed(self):
         """A non-rate-limit failure proves the site answers: stop probing."""
         with self._lock:
-            if self.until > self.clock() or not self.probe:
+            if self.until > self._now() or not self.probe:
                 return
             self.probe = False
             self._save()
@@ -197,7 +231,8 @@ class RateLimitGate:
     def remaining(self):
         """Seconds left in the cooldown; 0 when a request may go out again."""
         with self._lock:
-            return max(0.0, self.until - self.clock())
+            now = self._now()
+            return min(max(0.0, self.until - now), self._rollback_bound)
 
     def reset(self):
         """Explicit user "continue": clear the streak, keep an unexpired cooldown.
@@ -214,13 +249,13 @@ class RateLimitGate:
             self.started_at = None
             # A stale result from before this reset must not restart the streak.
             self.epoch += 1
-            if self.until <= self.clock():
+            if self.until <= self._now():
                 self.until = 0.0
             self._save()
 
     def snapshot(self):
         with self._lock:
-            cooling = self.until > self.clock()
+            cooling = self.until > self._now()
             return {'cooling': cooling, 'until': self.until if cooling else None,
                     'streak': self.streak, 'probe': self.probe,
                     'started_at': self.started_at, 'pause_after': self.pause_after,

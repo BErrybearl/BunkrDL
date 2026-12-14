@@ -27,6 +27,29 @@ class Clock:
             self.now += seconds
 
 
+class StopEvent:
+    """Minimal stop_event double recording wait(timeout) calls."""
+    def __init__(self, on_wait=None):
+        self.flag = False
+        self.waits = []
+        self.on_wait = on_wait
+
+    def is_set(self):
+        return self.flag
+
+    def set(self):
+        self.flag = True
+
+    def clear(self):
+        self.flag = False
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        if self.on_wait is not None:
+            self.on_wait(timeout)
+        return self.flag
+
+
 class LimiterTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
@@ -43,15 +66,53 @@ class LimiterTests(unittest.TestCase):
             self.assertGreaterEqual(right - left + 1e-9, .2)
 
     def test_stop_during_wait_does_not_reserve_future_start(self):
-        stop = threading.Event()
-        def sleep(seconds):
-            stop.set()
-        throttle = RequestThrottle(1, clock=self.clock, sleep=sleep)
+        stop = StopEvent()
+        stop.on_wait = lambda seconds: stop.set()
+        sleeps = []
+        throttle = RequestThrottle(1, clock=self.clock, sleep=sleeps.append)
         self.assertTrue(throttle.acquire())
         self.assertFalse(throttle.acquire(stop))
+        self.assertEqual(stop.waits, [1.0])
+        self.assertEqual(sleeps, [])
         self.clock.advance(1)
         stop.clear()
         self.assertTrue(throttle.acquire(stop))
+
+    def test_stop_event_wait_replaces_sleep_and_polling(self):
+        stop = StopEvent(on_wait=self.clock.advance)
+        sleeps = []
+        throttle = RequestThrottle(1, clock=self.clock, sleep=sleeps.append)
+        self.assertTrue(throttle.acquire())
+        self.assertTrue(throttle.acquire(stop))
+        self.assertEqual(stop.waits, [1.0])
+        self.assertEqual(sleeps, [])
+
+    def test_hosts_use_independent_buckets_and_none_keeps_the_global_bucket(self):
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            self.clock.advance(seconds)
+
+        throttle = RequestThrottle(1, clock=self.clock, sleep=sleep)
+        self.assertTrue(throttle.acquire(host="api.example"))
+        self.assertTrue(throttle.acquire(host="cdn.example"))
+        self.assertTrue(throttle.acquire(host="sign.example"))
+        self.assertTrue(throttle.acquire())
+        self.assertEqual(sleeps, [])
+        self.clock.advance(0.3)
+        self.assertTrue(throttle.acquire(host="api.example"))
+        self.assertEqual([round(s, 6) for s in sleeps], [0.7])
+        # Other hosts were never blocked by the API host's 0.7 s wait.
+        self.assertTrue(throttle.acquire(host="cdn.example"))
+        self.assertTrue(throttle.acquire())
+        self.assertEqual([round(s, 6) for s in sleeps], [0.7])
+        self.clock.advance(0.4)
+        self.assertTrue(throttle.acquire())
+        self.assertEqual([round(s, 6) for s in sleeps], [0.7, 0.6])
+        self.clock.advance(0.4)
+        self.assertTrue(throttle.acquire(host=""))
+        self.assertEqual([round(s, 6) for s in sleeps], [0.7, 0.6, 0.6])
 
     def test_threaded_starts_share_one_timeline(self):
         throttle = RequestThrottle(.2, clock=self.clock, sleep=self.clock.advance)
@@ -313,6 +374,35 @@ class LimiterTests(unittest.TestCase):
         self.assertEqual(gate.remaining(), 90)
         self.clock.advance(90)
         self.assertEqual(gate.remaining(), 0)
+
+    def test_gate_remaining_clamps_after_a_wall_clock_rollback(self):
+        gate = self.gate()
+        gate.limited()
+        self.assertEqual(gate.remaining(), 120)
+        self.clock.now = -100000.0
+        self.assertLessEqual(gate.remaining(), max(gate.cap, 3600))
+        self.assertEqual(gate.remaining(), 3600)
+        self.assertTrue(gate.cooling())
+        self.clock.now = -100000.0 + 3600
+        self.assertEqual(gate.remaining(), 0)
+        self.assertFalse(gate.cooling())
+
+    def test_gate_load_clamps_a_deadline_beyond_the_rollback_bound(self):
+        bound = max(900, 3600)
+        self.meta[RateLimitGate.DEADLINE] = str(self.clock() + 10_000_000)
+        gate = self.gate().load()
+        self.assertEqual(gate.until, self.clock() + bound)
+        self.assertEqual(gate.remaining(), bound)
+        self.meta.clear()
+        self.meta['web:lane:image:cooldown_until'] = str(self.clock() + 10_000_000)
+        legacy = self.gate().load()
+        self.assertEqual(legacy.until, self.clock() + bound)
+        self.assertEqual(legacy.remaining(), bound)
+        self.meta.clear()
+        self.meta[RateLimitGate.DEADLINE] = str(self.clock() + 10_000_000)
+        wide = self.gate(cap=5000).load()
+        self.assertEqual(wide.until, self.clock() + 5000)
+        self.assertEqual(wide.remaining(), 5000)
 
     def test_cooldown_recovery_spaces_every_slot_by_its_own_gap(self):
         gate = self.gate()

@@ -120,6 +120,10 @@ class _MirrorForbidden(ChallengeRequired):
 
 
 class BunkrClient:
+    # A cached signed link is reused only while it still has this much life.
+    SIGNATURE_MIN_REMAINING = 120.0
+    SIGNATURE_CACHE_LIMIT = 512
+
     def __init__(self, config, session=None, *, throttle=None, fail_fast=False,
                  clock=None, sleep=None, wall_clock=None):
         self.config = config
@@ -132,6 +136,9 @@ class BunkrClient:
         self._lock = threading.Lock()
         self._throttle = throttle
         self.fail_fast = fail_fast
+        # (file_id, slug) -> ResolvedLink; only valid signatures are stored.
+        self._signature_cache = {}
+        self._signature_lock = threading.Lock()
 
     @property
     def throttle(self):
@@ -161,15 +168,27 @@ class BunkrClient:
         except Exception:
             pass
 
+    def _acquire_throttle(self, url, stop_event):
+        """Offer the host to older test doubles that only accept stop_event."""
+        acquire = self._throttle.acquire
+        host = urlsplit(url).hostname
+        try:
+            return acquire(stop_event=stop_event, host=host)
+        except TypeError:
+            if stop_event is not None:
+                return acquire(stop_event)
+            return acquire()
+
     def _request(self, method, url, stage=None, *, stop_event=None, **kwargs):
         headers = {"User-Agent": self.config.user_agent, **kwargs.pop("headers", {})}
         for _ in range(9):
             if self._throttle is not None:
-                admitted = (self._throttle.acquire(stop_event) if stop_event is not None
-                            else self._throttle.acquire())
+                admitted = self._acquire_throttle(url, stop_event)
                 if admitted is False:
                     raise TransientError("请求已停止")
             else:
+                if stop_event is not None and stop_event.is_set():
+                    raise TransientError("请求已停止")
                 with self._lock:
                     if self._last_request is not None:
                         delay = self.config.request_interval - (self._clock() - self._last_request)
@@ -205,6 +224,7 @@ class BunkrClient:
                 response.close()
                 detail = "：文件服务器正在维护" if _maintenance(url) or "maintenance" in body.lower() else ""
                 error = RateLimited(f"HTTP {status}{detail}", retry_after=retry)
+                error.status = status
                 error.invalid_retry_after = raw_retry is not None and retry is None
                 tag_error(error, stage, url)
                 raise error
@@ -245,11 +265,13 @@ class BunkrClient:
             if status in _TRANSIENT_STATUSES:
                 response.close()
                 error = TransientError(f"HTTP {status}")
+                error.status = status
                 tag_error(error, stage, url)
                 raise error
             if status >= 400:
                 response.close()
                 error = BunkrError(f"服务器返回 HTTP {status}")
+                error.status = status
                 tag_error(error, stage, url)
                 raise error
             return response
@@ -257,7 +279,7 @@ class BunkrClient:
         tag_error(error, stage, url)
         raise error
 
-    def _page(self, url):
+    def _page(self, url, *, stop_event=None):
         path = urlsplit(url)
         domains = self.config.domains or [path.netloc]
         if self.fail_fast:
@@ -266,10 +288,13 @@ class BunkrClient:
         timed_out = False
         target = None
         for domain in domains:
+            if stop_event is not None and stop_event.is_set():
+                raise TransientError("请求已停止")
             root = domain.rstrip("/") if "://" in domain else "https://" + domain
             target = root + path.path + ("?" + path.query if path.query else "")
             try:
-                response = self._request("GET", target, stage=STAGE_PAGE)
+                response = self._request("GET", target, stage=STAGE_PAGE,
+                                         stop_event=stop_event)
                 actual = response.url or target
                 # Some mirrors drop advanced=1 during a redirect.
                 if dict(parse_qsl(path.query)).get("advanced") == "1" and dict(parse_qsl(urlsplit(actual).query)).get("advanced") != "1":
@@ -277,7 +302,7 @@ class BunkrClient:
                     parts = urlsplit(actual)
                     query = dict(parse_qsl(parts.query), advanced="1")
                     response = self._request("GET", urlunsplit(parts._replace(query=urlencode(query))),
-                                             stage=STAGE_PAGE)
+                                             stage=STAGE_PAGE, stop_event=stop_event)
                 return response
             except _MirrorForbidden:
                 challenged = True
@@ -324,10 +349,11 @@ class BunkrClient:
             raise BunkrError("Bunkr 链接路径无效")
         return parts, unquote(match[2])
 
-    def get_album(self, url):
+    def get_album(self, url, *, stop_event=None):
         parts, album_id = self._input(url, "a")
         query = dict(parse_qsl(parts.query), advanced="1")
-        response = self._page(urlunsplit(parts._replace(query=urlencode(query), fragment="")))
+        response = self._page(urlunsplit(parts._replace(query=urlencode(query), fragment="")),
+                              stop_event=stop_event)
         try:
             text = _text(response)
             page = _Page(text)
@@ -355,9 +381,9 @@ class BunkrClient:
         finally:
             response.close()
 
-    def get_file(self, url):
+    def get_file(self, url, *, stop_event=None):
         _, slug = self._input(url, "f|v|i|d")
-        response = self._page(url)
+        response = self._page(url, stop_event=stop_event)
         try:
             page = _Page(_text(response))
             if not page.file_id:
@@ -396,13 +422,84 @@ class BunkrClient:
         finally:
             response.close()
 
+    @staticmethod
+    def _candidate_failure(error):
+        """Transport breaks and 5xx answers may switch endpoint; 403/429 do not."""
+        status = getattr(error, "status", None)
+        if isinstance(status, int) and 500 <= status < 600:
+            return True
+        if isinstance(error, TransientError):
+            return str(error) != "请求已停止"
+        return False
+
+    def _cached_signature(self, key):
+        with self._signature_lock:
+            link = self._signature_cache.get(key)
+            if link is None:
+                return None
+            expires = link.expires_at
+            if expires is None or expires - self._wall_clock() <= self.SIGNATURE_MIN_REMAINING:
+                self._signature_cache.pop(key, None)
+                return None
+            return link
+
+    def _remember_signature(self, key, link):
+        now = self._wall_clock()
+        with self._signature_lock:
+            for old_key, old in list(self._signature_cache.items()):
+                expires = old.expires_at
+                if expires is None or expires - now <= self.SIGNATURE_MIN_REMAINING:
+                    self._signature_cache.pop(old_key, None)
+            if len(self._signature_cache) >= self.SIGNATURE_CACHE_LIMIT:
+                self._signature_cache.pop(next(iter(self._signature_cache)))
+            self._signature_cache[key] = link
+
+    def invalidate_signature(self, file_id=None, slug=None):
+        """Drop cached signed links, e.g. after the CDN answers 403/410.
+
+        Without arguments the whole cache is cleared; with file_id/slug only
+        matching entries are removed.
+        """
+        with self._signature_lock:
+            if file_id is None and slug is None:
+                self._signature_cache.clear()
+                return
+            for key in list(self._signature_cache):
+                key_id, key_slug = key
+                if file_id is not None and key_id != str(file_id):
+                    continue
+                if slug is not None and key_slug != str(slug):
+                    continue
+                self._signature_cache.pop(key, None)
+
+    def _json_with_candidates(self, urls, method, stage, *, stop_event=None, **kwargs):
+        """Call one API/signing endpoint, moving on only after transient breaks."""
+        last = len(urls) - 1
+        for index, url in enumerate(urls):
+            try:
+                return url, self._json(method, url, stage=stage,
+                                       stop_event=stop_event, **kwargs)
+            except Exception as error:
+                if index == last or not self._candidate_failure(error):
+                    raise
+                if stop_event is not None and stop_event.is_set():
+                    raise
+        raise AssertionError("候选地址为空")
+
     def resolve(self, file, *, stop_event=None):
-        file_id = file.file_id or self.get_file(file.page_url).file_id
+        file_id = file.file_id or self.get_file(file.page_url, stop_event=stop_event).file_id
+        file_id = str(file_id)
+        cache_key = (file_id, str(getattr(file, "slug", "") or ""))
+        cached = self._cached_signature(cache_key)
+        if cached is not None:
+            return cached
         referer = self.config.api_referer
         origin = urlunsplit(urlsplit(referer)._replace(path="", query="", fragment=""))
         headers = {"Referer": referer, "Origin": origin}
-        data = self._json("POST", self.config.api_url, stage=STAGE_RESOLVE,
-                          stop_event=stop_event, json={"id": str(file_id)}, headers=headers)
+        api_urls = self.config.effective_api_urls() or [self.config.api_url]
+        api_url, data = self._json_with_candidates(
+            api_urls, "POST", STAGE_RESOLVE, stop_event=stop_event,
+            json={"id": file_id}, headers=headers)
         try:
             if data.get("url"):
                 direct = data["url"]
@@ -418,15 +515,16 @@ class BunkrClient:
                 raise ValueError
         except (KeyError, ValueError, TypeError, UnicodeError):
             error = BunkrError("文件接口的下载地址无效")
-            tag_error(error, STAGE_RESOLVE, self.config.api_url)
+            tag_error(error, STAGE_RESOLVE, api_url)
             raise error from None
         if _maintenance(direct):
             error = Maintenance("文件服务器正在维护")
             tag_error(error, STAGE_RESOLVE, direct)
             raise error
-        signature = self._json("GET", self.config.sign_url, stage=STAGE_SIGN,
-                               stop_event=stop_event,
-                               params={"path": unquote(parts.path)}, headers=headers)
+        sign_urls = self.config.effective_sign_urls() or [self.config.sign_url]
+        sign_url, signature = self._json_with_candidates(
+            sign_urls, "GET", STAGE_SIGN, stop_event=stop_event,
+            params={"path": unquote(parts.path)}, headers=headers)
         try:
             token = signature["token"]
             expires = float(signature["ex"])
@@ -437,7 +535,9 @@ class BunkrClient:
             signed = urlunsplit(parts._replace(query=urlencode(query), fragment=""))
         except (KeyError, ValueError, TypeError):
             error = BunkrError("签名接口的返回值无效")
-            tag_error(error, STAGE_SIGN, self.config.sign_url)
+            tag_error(error, STAGE_SIGN, sign_url)
             raise error from None
-        return ResolvedLink(signed, referer, unquote(parts.path.rsplit("/", 1)[-1]), expires,
+        link = ResolvedLink(signed, referer, unquote(parts.path.rsplit("/", 1)[-1]), expires,
                             {"User-Agent": self.config.user_agent, "Referer": referer})
+        self._remember_signature(cache_key, link)
+        return link

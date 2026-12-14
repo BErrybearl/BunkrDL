@@ -52,8 +52,10 @@ class Config:
     # Endpoints (change often; keep configurable)
     domains: list[str] = field(default_factory=lambda: ["bunkr.cr", "bunkr.si", "bunkr.site", "bunkr.ph", "bunkr.pk", "bunkr.ru"])
     api_url: str = "https://dl.bunkr.cr/api/_001_v2"
+    api_urls: list[str] = field(default_factory=list)
     api_referer: str = "https://dl.bunkr.cr/"
     sign_url: str = "https://glb-apisign.cdn.cr/sign"
+    sign_urls: list[str] = field(default_factory=list)
     user_agent: str = DEFAULT_UA
 
     link_name_param: bool = True
@@ -96,6 +98,14 @@ class Config:
     # Web
     web_host: str = "127.0.0.1"
     web_port: int = 8766
+
+    def effective_api_urls(self) -> list[str]:
+        """Configured API candidates, or the single legacy api_url."""
+        return list(self.api_urls) if self.api_urls else [self.api_url]
+
+    def effective_sign_urls(self) -> list[str]:
+        """Configured signing candidates, or the single legacy sign_url."""
+        return list(self.sign_urls) if self.sign_urls else [self.sign_url]
 
 
 def config_path(path=None) -> Path:
