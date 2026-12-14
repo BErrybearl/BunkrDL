@@ -95,6 +95,39 @@ class ConfigOverridesTests(unittest.TestCase):
         for key, value in updates.items():
             self.assertEqual(getattr(saved, key), value)
 
+    def test_endpoint_candidate_lists_and_fallbacks(self):
+        from bunkrdl.config import Config
+        default = Config()
+        self.assertEqual((default.api_urls, default.sign_urls), ([], []))
+        self.assertEqual(default.effective_api_urls(), [default.api_url])
+        self.assertEqual(default.effective_sign_urls(), [default.sign_url])
+        multiple = Config(api_url="https://only-api.example/base",
+                          api_urls=["https://api-a.example/api", "https://api-b.example/api"],
+                          sign_url="https://only-sign.example/base",
+                          sign_urls=["https://sign-a.example/sign", "https://sign-b.example/sign"])
+        self.assertEqual(multiple.effective_api_urls(),
+                         ["https://api-a.example/api", "https://api-b.example/api"])
+        self.assertEqual(multiple.effective_sign_urls(),
+                         ["https://sign-a.example/sign", "https://sign-b.example/sign"])
+        urls = multiple.effective_api_urls()
+        urls.append("https://mutated.example/api")
+        self.assertEqual(len(multiple.api_urls), 2)
+        empty = Config(api_url="https://only-api.example/base",
+                       sign_url="https://only-sign.example/base",
+                       api_urls=[], sign_urls=[])
+        self.assertEqual(empty.effective_api_urls(), ["https://only-api.example/base"])
+        self.assertEqual(empty.effective_sign_urls(), ["https://only-sign.example/base"])
+
+    def test_endpoint_candidate_lists_load_from_toml(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            'api_urls = ["https://api-a.example/api", "https://api-b.example/api"]\n'
+            'sign_urls = ["https://sign-a.example/sign"]\n', encoding="utf-8")
+        config = load_config()
+        self.assertEqual(config.effective_api_urls(),
+                         ["https://api-a.example/api", "https://api-b.example/api"])
+        self.assertEqual(config.effective_sign_urls(), ["https://sign-a.example/sign"])
+
     def test_paths_use_the_current_environment_per_instance(self):
         from bunkrdl.config import Config
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:

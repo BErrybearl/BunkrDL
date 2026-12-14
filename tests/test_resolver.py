@@ -72,9 +72,13 @@ class ResolverTests(unittest.TestCase):
     def client(self, *results, **overrides):
         self.session = Session(*results)
         config = Config(domains=["first.example", "second.example"], request_interval=0)
+        wall_clock = overrides.pop("wall_clock", None)
         for key, value in overrides.items():
             setattr(config, key, value)
-        return BunkrClient(config, self.session)
+        client = BunkrClient(config, self.session)
+        if wall_clock is not None:
+            client._wall_clock = wall_clock
+        return client
 
     def file(self, file_id="1001"):
         return AlbumFile(file_id, "sample_001.jpg", "sample-slug-001", "https://old.example/f/sample-slug-001")
@@ -167,11 +171,51 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(self.session.calls[1][1], "https://sign.example/custom")
         self.assertEqual(result.headers, {"Referer": "https://referer.example/", "User-Agent": "Sample-UA"})
 
-    def test_resolve_signs_again_every_time(self):
+    def test_signature_cache_reuses_link_while_more_than_120s_remain(self):
+        now = [1800006000.0]  # 1200 s before the fixture expiry 1800007200
         client = self.client(response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("first"),
-                             response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("second"))
-        self.assertNotEqual(client.resolve(self.file()).url, client.resolve(self.file()).url)
+                             wall_clock=lambda: now[0])
+        first = client.resolve(self.file())
+        second = client.resolve(self.file())
+        self.assertEqual(second.url, first.url)
+        self.assertEqual(len(self.session.calls), 2)
+
+    def test_signature_cache_refreshes_within_120s_and_skips_invalid_signatures(self):
+        now = [1800007200.0 - 100.0]
+        client = self.client(response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("first"),
+                             response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("second"),
+                             wall_clock=lambda: now[0])
+        first = client.resolve(self.file())
+        second = client.resolve(self.file())
+        self.assertNotEqual(first.url, second.url)
         self.assertEqual(len(self.session.calls), 4)
+        invalid = self.client(response({"url": "https://cdn.example/storage_001.jpg"}),
+                              response({"token": "", "ex": 1}),
+                              response({"url": "https://cdn.example/storage_001.jpg"}),
+                              self.signature("valid"), wall_clock=lambda: 1800006000.0)
+        with self.assertRaises(BunkrError):
+            invalid.resolve(self.file())
+        self.assertIn("token=valid", invalid.resolve(self.file()).url)
+        self.assertEqual(len(self.session.calls), 4)
+
+    def test_invalidate_signature_drops_matching_entries(self):
+        now = [1800006000.0]
+        client = self.client(response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("first"),
+                             response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("second"),
+                             response({"url": "https://cdn.example/storage_001.jpg"}), self.signature("third"),
+                             wall_clock=lambda: now[0])
+        first = client.resolve(self.file())
+        self.assertEqual(client.resolve(self.file()).url, first.url)
+        client.invalidate_signature("1001", "other-slug")
+        self.assertEqual(client.resolve(self.file()).url, first.url)
+        self.assertEqual(len(self.session.calls), 2)
+        client.invalidate_signature("1001", "sample-slug-001")
+        second = client.resolve(self.file())
+        self.assertIn("token=second", second.url)
+        client.invalidate_signature()
+        third = client.resolve(self.file())
+        self.assertIn("token=third", third.url)
+        self.assertEqual(len(self.session.calls), 6)
 
     def test_all_single_file_routes(self):
         for route in "fvid":
@@ -408,6 +452,114 @@ class ResolverTests(unittest.TestCase):
             client.resolve(self.file(), stop_event=stop)
         self.assertEqual(seen, [stop])
         self.assertEqual(session.calls, [])
+
+    def test_shared_throttle_receives_each_request_host(self):
+        seen = []
+
+        class Throttle:
+            def acquire(self, stop_event=None, *, host=None):
+                seen.append((stop_event, host))
+                return True
+
+        session = Session(response("", 302, {"Location": "https://second.example/a/sample?advanced=1"}),
+                          response(fixture("album")))
+        client = BunkrClient(Config(domains=["first.example", "second.example"], request_interval=0),
+                             session, throttle=Throttle())
+        client.get_album("https://any.example/a/sample")
+        self.assertEqual([host for _, host in seen], ["first.example", "second.example"])
+
+    def test_page_forwards_stop_event_to_the_throttle(self):
+        seen = []
+        stop = threading.Event()
+
+        class Throttle:
+            def acquire(self, stop_event=None, *, host=None):
+                seen.append((stop_event, host))
+                return True
+
+        session = Session(response(fixture("album")))
+        client = BunkrClient(Config(domains=["first.example"], request_interval=0),
+                             session, throttle=Throttle())
+        client.get_album("https://any.example/a/sample", stop_event=stop)
+        self.assertEqual(seen, [(stop, "first.example")])
+
+    def test_page_stop_event_stops_before_and_between_mirrors(self):
+        stop = threading.Event()
+        stop.set()
+        client = self.client()
+        with self.assertRaisesRegex(TransientError, "请求已停止"):
+            client._page("https://any.example/a/sample", stop_event=stop)
+        self.assertEqual(self.session.calls, [])
+        stop = threading.Event()
+        client = self.client()
+
+        def request(method, url, **kwargs):
+            self.session.calls.append((method, url, kwargs))
+            stop.set()
+            raise requests.ConnectionError("offline")
+
+        client.session.request = request
+        with self.assertRaisesRegex(TransientError, "请求已停止"):
+            client._page("https://any.example/a/sample", stop_event=stop)
+        self.assertEqual(len(self.session.calls), 1)
+
+    def test_api_candidates_switch_on_transport_timeout_and_5xx(self):
+        failures = (requests.ConnectionError("offline"), requests.Timeout("slow"),
+                    response("", 500), response("", 501), response("", 502), response("", 504))
+        for failure in failures:
+            label = (type(failure).__name__ if isinstance(failure, Exception)
+                     else failure.status_code)
+            with self.subTest(failure=label):
+                client = self.client(failure, response({"url": "https://cdn.example/storage_001.jpg"}),
+                                     self.signature(),
+                                     api_urls=["https://api-a.example/api", "https://api-b.example/api"])
+                result = client.resolve(self.file())
+                self.assertIn("token=sample-token", result.url)
+                self.assertEqual([call[1] for call in self.session.calls],
+                                 ["https://api-a.example/api", "https://api-b.example/api",
+                                  client.config.sign_url])
+
+    def test_api_candidates_do_not_retry_on_403_challenge_or_429(self):
+        cases = ((response("", 403), ChallengeRequired),
+                 (response("DDoS-Guard", 503), ChallengeRequired),
+                 (response("", 429, {"Retry-After": "5"}), RateLimited))
+        for failure, expected in cases:
+            with self.subTest(status=failure.status_code):
+                client = self.client(failure, response({"url": "https://cdn.example/a.jpg"}),
+                                     self.signature(),
+                                     api_urls=["https://api-a.example/api", "https://api-b.example/api"])
+                with self.assertRaises(expected):
+                    client.resolve(self.file())
+                self.assertEqual(len(self.session.calls), 1)
+
+    def test_sign_candidates_switch_on_transport_timeout_and_5xx(self):
+        failures = (requests.ConnectionError("offline"), requests.Timeout("slow"),
+                    response("", 500), response("", 502), response("", 504))
+        for failure in failures:
+            label = (type(failure).__name__ if isinstance(failure, Exception)
+                     else failure.status_code)
+            with self.subTest(failure=label):
+                client = self.client(response({"url": "https://cdn.example/storage_001.jpg"}),
+                                     failure, self.signature("second"),
+                                     sign_urls=["https://sign-a.example/sign", "https://sign-b.example/sign"])
+                result = client.resolve(self.file())
+                self.assertIn("token=second", result.url)
+                self.assertEqual([call[1] for call in self.session.calls],
+                                 [client.config.api_url, "https://sign-a.example/sign",
+                                  "https://sign-b.example/sign"])
+
+    def test_sign_candidates_do_not_retry_on_403_challenge_or_429(self):
+        cases = ((response("", 403), ChallengeRequired),
+                 (response("DDoS-Guard", 200), ChallengeRequired),
+                 (response("", 429, {"Retry-After": "5"}), RateLimited))
+        for failure, expected in cases:
+            with self.subTest(status=failure.status_code):
+                client = self.client(response({"url": "https://cdn.example/storage_001.jpg"}),
+                                     failure, self.signature(),
+                                     sign_urls=["https://sign-a.example/sign", "https://sign-b.example/sign"])
+                with self.assertRaises(expected):
+                    client.resolve(self.file())
+                self.assertEqual(len(self.session.calls), 2)
 
     def test_redirect_loop_is_bounded(self):
         client = self.client(*(response("", 302, {"Location": "/a/sample"}) for _ in range(9)))
