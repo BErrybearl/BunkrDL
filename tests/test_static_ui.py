@@ -89,6 +89,7 @@ const resetRequests = () => { requests.length = 0; };
 const isState = path => path.startsWith('/api/state');
 const isDetail = path => path.startsWith('/api/albums/abc?');
 const detailCalls = () => requests.filter(item => isDetail(item.path));
+const noticeText = () => document.getElementById('notice-text').textContent;
 
 function baseSnapshot(over) {
   return Object.assign({
@@ -210,6 +211,24 @@ class StaticAssetTests(unittest.TestCase):
         self.assertIn('.chips { flex-wrap: wrap; }', css)
         # 暂停按钮不得再使用不存在的类名。
         self.assertNotIn("'btn danger'", APP.read_text(encoding="utf-8"))
+
+    def test_新增提示条死节点健康与队列抽屉齐备(self):
+        html = INDEX.read_text(encoding="utf-8")
+        for element_id in ("notice-text", "notice-close", "host-health", "host-health-text",
+                           "host-health-retry", "banner-dismiss", "queued-open",
+                           "queue-drawer", "queue-list", "queue-close", "queue-refresh"):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        self.assertIn('aria-controls="queue-drawer"', html)
+        self.assertNotIn('style="', html, "CSP 下页面不得有内联样式")
+        css = CSS.read_text(encoding="utf-8")
+        for selector in (".notice-close {", ".host-health {", ".queue-row {",
+                         ".service-stopped main {", ".error-chip-active {"):
+            self.assertIn(selector, css, selector)
+        app = APP.read_text(encoding="utf-8")
+        for token in ("NOTICE_TTL = 5000", "refreshQueued", "dismiss-pause", "hosts/clear",
+                      "reason=", "试探中（单文件测试恢复）", "bannerDismissedFailures",
+                      "已暂停（排队中）", "限速冷却中"):
+            self.assertIn(token, app, token)
 
     def test_no_external_references_or_personal_paths(self):
         for path in (INDEX, CSS, APP):
@@ -577,10 +596,10 @@ const summary = document.getElementById('batch-summary').textContent;
 assert.ok(summary.includes('已导入 1 个相册'), summary);
 assert.ok(summary.includes('失败 1 条'), summary);
 assert.ok(summary.includes('链接无效'), summary);
-assert.ok(document.getElementById('notice').textContent.includes('成功 1 个'));
+assert.ok(noticeText().includes('成功 1 个'));
 
 await UI.refreshAlbum('abc', '测试相册');
-assert.equal(document.getElementById('notice').textContent, '相册「测试相册」共 120 个文件，新增 20 个');
+assert.equal(noticeText(), '相册「测试相册」共 120 个文件，新增 20 个');
 """)
 
     def test_停止服务二次确认并停止轮询(self):
@@ -603,9 +622,13 @@ await UI.startShutdown();
 assert.equal(posted, '/api/server/shutdown');
 assert.equal(S.stopping, true);
 assert.equal(document.getElementById('stopped-bar').hidden, false);
-assert.equal(document.getElementById('notice').textContent, '本地服务已停止，可关闭此标签页');
+assert.equal(noticeText(), '本地服务已停止，可关闭此标签页');
 assert.equal(S.pollTimer, 0, '停止服务后不得再排轮询');
 assert.equal(document.getElementById('pause').disabled, true);
+assert.ok(document.body.className.includes('service-stopped'), '停服后主区域应进入禁用状态');
+resetRequests();
+await UI.refresh();
+assert.equal(requests.length, 0, '停服后不再发请求');
 """)
 
     def test_筛选芯片数量与排序参数(self):
@@ -646,7 +669,7 @@ assert.equal(document.getElementById('add-form').hidden, false);
 
 global.__respond = () => ({});
 await UI.submitBatchImport('  \n  \n');
-assert.ok(document.getElementById('notice').textContent.includes('至少一条链接'));
+assert.ok(noticeText().includes('至少一条链接'));
 """)
 
     def test_相册详情按页渲染且空页有占位行(self):
@@ -831,7 +854,7 @@ document.getElementById('page-jump').value = '999';
 await UI.jumpToPage();
 assert.equal(requests.length, 0, '越界页码不发请求');
 assert.equal(S.page, 7);
-assert.ok(document.getElementById('notice').textContent.includes('1 至 50'));
+assert.ok(noticeText().includes('1 至 50'));
 """)
 
     def test_点击空白或按_Escape_收起菜单(self):
@@ -888,4 +911,350 @@ route(path => isState(path) ? statePayload({ next: 3 }) : albumPayload({}));
 await UI.refresh();
 assert.equal(document.getElementById('pause').className, 'btn', '正常运行时保持普通样式');
 assert.equal(document.getElementById('pause').textContent, '暂停全部');
+""")
+
+    def test_提示条可关闭且轮询恢复与继续后自动清除(self):
+        run_checks(r"""
+UI.bindEvents();
+route(path => isState(path) ? statePayload({ next: 2 }) : {});
+UI.notify('无法连接到本机服务', 'error', { source: 'poll' });
+assert.equal(noticeText(), '无法连接到本机服务');
+assert.equal(document.getElementById('notice').hidden, false);
+assert.ok(document.getElementById('notice').className.includes('notice-error'));
+
+await UI.refresh();
+assert.equal(noticeText(), '', '轮询恢复后应清掉断连红字');
+assert.equal(document.getElementById('notice').hidden, true);
+
+UI.notify('已暂停全部', 'warn', { source: 'pause' });
+assert.equal(noticeText(), '已暂停全部');
+S.snapshot = statePayload({ snapshot: { paused: true } }).snapshot;
+await UI.togglePause();
+assert.equal(noticeText(), '', '继续后应清掉暂停提醒');
+
+UI.notify('复制成功');
+assert.equal(noticeText(), '复制成功');
+document.getElementById('notice-close').click();
+assert.equal(noticeText(), '');
+assert.equal(document.getElementById('notice').hidden, true);
+""")
+
+    def test_行内红字在排队或处理中不残留(self):
+        run_checks(r"""
+UI.bindEvents();
+const failedAlbum = over => albumPayload({
+  total: 1, total_filtered: 1, counts: { pending: 0, downloading: 0, done: 0, failed: 1, exported: 0, skipped: 0 },
+  files: [fileItem(0, Object.assign({ status: 'failed', last_error: '连接超时' }, over || {}))]
+});
+let current = failedAlbum();
+route(path => isState(path) ? statePayload({ next: 2 }) : current);
+await UI.openAlbum('abc');
+const row = document.getElementById('files').children[0];
+const statusCell = row.children[5];
+const stateLine = statusCell.children[0];
+const detail = statusCell.children[1];
+const errorBox = statusCell.children[2];
+const retry = statusCell.children[3].children[0];
+assert.ok(stateLine.children[1].className.includes('error'), '失败时应显示红字');
+assert.equal(detail.hidden, false);
+assert.equal(errorBox.hidden, false);
+assert.equal(retry.hidden, false, '失败文件应显示重试');
+errorBox.open = true;
+
+current = failedAlbum({ queued: true });
+await UI.loadAlbum('queued');
+assert.ok(!stateLine.children[1].className.includes('error'), '排队时不应保留旧错误红字');
+assert.equal(detail.hidden, true);
+assert.equal(errorBox.hidden, true);
+assert.equal(errorBox.open, false, '红字消失时应收起错误详情');
+assert.equal(retry.hidden, true, '排队中即使有 last_error 也不显示重试');
+assert.ok(!row.textContent.includes('连接超时'));
+
+current = failedAlbum({ active: true });
+await UI.loadAlbum('active');
+assert.ok(row.textContent.includes('下载中'));
+assert.equal(detail.hidden, true);
+assert.equal(retry.hidden, true, '处理中不显示单条重试');
+""")
+
+    def test_排队状态区分暂停与限速冷却(self):
+        run_checks(r"""
+const queued = { queued: true, lane: 'image', status: 'pending' };
+S.snapshot = { paused: true };
+assert.equal(UI.statusText(queued), '已暂停（排队中）');
+S.snapshot = { paused: false, gate: { cooling: true, until: Date.now() / 1000 + 10 } };
+assert.equal(UI.statusText(queued), '限速冷却中');
+S.snapshot = { paused: false, lanes: { image: { cooldown_until: Date.now() / 1000 + 5 } } };
+assert.equal(UI.statusText(queued), '限速冷却中');
+S.snapshot = { paused: false };
+assert.equal(UI.statusText(queued), '等待处理');
+""")
+
+    def test_失败横幅可忽略且自动暂停忽略走后端(self):
+        run_checks(r"""
+UI.bindEvents();
+const albums = failed => [{ id: 'abc', album_id: 'abc', title: '测试相册', total: 10,
+  status: '有失败', percent: 0, failed, queued: 0 }];
+let payload = statePayload({ next: 2, albums: albums(3) });
+route(path => isState(path) ? payload : {});
+await UI.refresh();
+const banner = document.getElementById('banner');
+assert.equal(banner.hidden, false);
+assert.ok(document.getElementById('banner-text').textContent.includes('有 3 个文件失败'));
+
+document.getElementById('banner-dismiss').click();
+await sleep(20);
+assert.equal(banner.hidden, true, '忽略后当前失败数不变时应隐藏');
+
+payload = statePayload({ next: 3, albums: albums(3) });
+await UI.refresh();
+assert.equal(banner.hidden, true, '失败数不变时保持忽略');
+
+payload = statePayload({ next: 4, albums: albums(5) });
+await UI.refresh();
+assert.equal(banner.hidden, false, '失败数变化后重新提示');
+assert.ok(document.getElementById('banner-text').textContent.includes('有 5 个文件失败'));
+
+let dismissed = false;
+route((path, body) => {
+  if (path === '/api/queue/dismiss-pause') { dismissed = true; return { message: '已忽略自动暂停' }; }
+  return statePayload({ next: 5, albums: albums(0), snapshot: {
+    paused: true, pause_kind: 'failures', pause_reason: '连续失败，已暂停', active: []
+  } });
+});
+await UI.refresh();
+document.getElementById('banner-dismiss').click();
+await sleep(30);
+assert.equal(dismissed, true, '队列为空的自动暂停应调用 dismiss-pause');
+""")
+
+    def test_重试失败在暂停时提示继续(self):
+        run_checks(r"""
+UI.bindEvents();
+route((path, body) => {
+  if (path === '/api/albums/abc/retry-failed') return { enqueued: 1, message: '已提交重试' };
+  return detailResponder({
+    total: 2,
+    counts: { pending: 1, downloading: 0, done: 0, failed: 1, exported: 0, skipped: 0 },
+    files: [fileItem(0, { status: 'failed', last_error: '连接超时' })]
+  })(path);
+});
+await UI.openAlbum('abc');
+S.snapshot = statePayload({ snapshot: { paused: true } }).snapshot;
+document.getElementById('retry-failed').click();
+await sleep(40);
+assert.ok(noticeText().includes('已提交重试'), noticeText());
+assert.ok(noticeText().includes('队列已暂停'), noticeText());
+assert.ok(noticeText().includes('继续'), noticeText());
+""")
+
+    def test_查看失败会校验相册确实有失败(self):
+        run_checks(r"""
+route(path => {
+  if (isState(path)) return statePayload({ next: 2 });
+  if (path.startsWith('/api/albums/good')) return albumPayload({ album_id: 'good', title: '可用相册' });
+  return albumPayload({ album_id: 'other', title: '其他相册' });
+});
+S.albums = [{ id: 'bad', album_id: 'bad', failed: 0 }, { id: 'good', album_id: 'good', failed: 2 }];
+S.snapshot = { recent_failures: [{ album_id: 'missing' }] };
+await UI.showFailed();
+assert.equal(S.albumId, 'good', '近期失败指向的相册不存在时应回退到有失败的相册');
+assert.equal(S.filter, 'failed');
+""")
+
+    def test_切相册清空检查结果与批量摘要(self):
+        run_checks(r"""
+route(detailResponder({}));
+document.getElementById('check-result').textContent = '旧的检查结果';
+document.getElementById('check-box').hidden = false;
+document.getElementById('copy-fallback').hidden = false;
+document.getElementById('copy-fallback').value = '旧链接';
+UI.toggleBatchMode(true);
+document.getElementById('batch-summary').textContent = '旧的导入摘要';
+UI.toggleBatchMode(false);
+assert.equal(document.getElementById('batch-summary').textContent, '', '关闭批量导入应清空摘要');
+
+await UI.openAlbum('abc');
+assert.equal(document.getElementById('check-result').textContent, '', '切相册应清空检查结果');
+assert.equal(document.getElementById('check-box').hidden, true);
+assert.equal(document.getElementById('copy-fallback').hidden, true);
+assert.equal(document.getElementById('copy-fallback').value, '');
+""")
+
+    def test_轮询中收到的刷新请求会在本轮结束后补拉(self):
+        run_checks(r"""
+const realFetch = global.fetch;
+let release = null;
+const blocked = new Promise(resolve => { release = resolve; });
+let calls = 0;
+global.fetch = async (path, options) => {
+  if (path.startsWith('/api/state')) {
+    calls += 1;
+    const current = calls;
+    if (current === 1) await blocked;
+    return { ok: true, status: 200, json: async () => statePayload({ next: current }) };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+try {
+  const first = UI.refresh();
+  await sleep(10);
+  await UI.refresh();
+  await sleep(10);
+  assert.equal(S.polling, true, '第一轮应仍在进行');
+  release();
+  await first;
+  assert.ok(calls >= 2, '轮询中的刷新请求不得丢帧：' + calls);
+  assert.equal(S.since, 2);
+} finally {
+  global.fetch = realFetch;
+}
+""")
+
+    def test_活跃卡片按_work_id_复用节点(self):
+        run_checks(r"""
+const activeSnap = (bytes, speed) => statePayload({ next: 2, snapshot: {
+  active: [{ work_id: 1, album_id: 'abc', file_id: 'f0', name: '文件 0.jpg',
+    action: 'download', lane: 'image', bytes, total: 1024, speed }]
+} });
+route(path => isState(path) ? activeSnap(512, 100) : albumPayload({}));
+await UI.refresh();
+const list = document.getElementById('active-list');
+const card = list.children[0];
+assert.ok(card.textContent.includes('50%'), card.textContent);
+
+route(path => isState(path) ? activeSnap(1024, 0) : albumPayload({}));
+await UI.refresh();
+assert.equal(list.children[0], card, '同一 work_id 应复用卡片节点，避免丢失焦点');
+assert.ok(card.textContent.includes('100%'), card.textContent);
+assert.equal(list.children.length, 1);
+""")
+
+    def test_冷却与试探进度优先读取_gate(self):
+        run_checks(r"""
+const realNow = Date.now;
+let clock = 1700000000000;
+Date.now = () => clock;
+const lanes = {
+  image: { setting: 2, effective: 2 },
+  video: { setting: 1, effective: 1 }
+};
+try {
+  UI.renderCooldown({ gate: {
+    cooling: true, until: 1700000100, started_at: 1699999950, streak: 2, pause_after: 4
+  }, lanes });
+  assert.ok(document.getElementById('cooldown-text').textContent.includes('冷却至'));
+  assert.ok(document.getElementById('cooldown-note').textContent.includes('已连续限速 2/4 次'));
+  assert.equal(document.getElementById('cooldown-bar').hidden, false);
+  assert.equal(document.getElementById('cooldown-bar').value, 33, '用 started_at→until 计算进度');
+
+  UI.renderCooldown({ gate: {
+    cooling: false, probe: true, until: null, streak: 2, pause_after: 4
+  }, lanes });
+  assert.equal(document.getElementById('cooldown-text').textContent, '试探中（单文件测试恢复）');
+  assert.equal(document.getElementById('cooldown-bar').hidden, true);
+} finally {
+  Date.now = realNow;
+}
+""")
+
+    def test_死节点健康条显示并可立即重连(self):
+        run_checks(r"""
+UI.bindEvents();
+let hit = false;
+let payload = statePayload({ next: 2, snapshot: { host_health: [
+  { host: 'cdn1.example', remaining: 42 },
+  { host: 'cdn2.example', remaining: 7 }
+] } });
+route((path, body) => {
+  if (path === '/api/hosts/clear') { hit = true; return { message: '已清除无响应节点' }; }
+  return payload;
+});
+await UI.refresh();
+const box = document.getElementById('host-health');
+assert.equal(box.hidden, false);
+const text = document.getElementById('host-health-text').textContent;
+assert.ok(text.includes('cdn1.example'), text);
+assert.ok(text.includes('42 秒'), text);
+
+document.getElementById('host-health-retry').click();
+await sleep(40);
+assert.equal(hit, true, '立即重连应调用 hosts/clear');
+assert.ok(noticeText().includes('已清除无响应节点'), noticeText());
+
+payload = statePayload({ next: 3 });
+await UI.refresh();
+assert.equal(box.hidden, true, '没有死节点时隐藏健康条');
+""")
+
+    def test_全局队列抽屉展示并可取消排队(self):
+        run_checks(r"""
+UI.bindEvents();
+let cancelled = null;
+route((path, body) => {
+  if (path === '/api/queue') {
+    return { items: [{ album_id: 'abc', file_id: 'f1', name: 'a.jpg', lane: 'image', album_title: '测试相册' }] };
+  }
+  if (path === '/api/albums/abc/cancel-queue') { cancelled = body; return { message: '已取消 1 个排队中的文件' }; }
+  return statePayload({ next: 2 });
+});
+await UI.openQueueDrawer();
+assert.equal(document.getElementById('queue-drawer').hidden, false);
+const rows = document.getElementById('queue-list').children;
+assert.equal(rows.length, 1);
+assert.ok(rows[0].textContent.includes('a.jpg'), rows[0].textContent);
+
+rows[0].children[2].click();
+await sleep(40);
+assert.deepEqual(cancelled, { file_ids: ['f1'] });
+assert.ok(noticeText().includes('已取消 1 个排队中的文件'), noticeText());
+
+UI.closeQueueDrawer();
+assert.equal(document.getElementById('queue-drawer').hidden, true);
+""")
+
+    def test_失败原因芯片可按原因筛选并再次取消(self):
+        run_checks(r"""
+UI.bindEvents();
+const paths = [];
+route(path => {
+  if (isState(path)) return statePayload({ next: 2 });
+  paths.push(path);
+  return detailResponder({
+    total: 10,
+    error_summary: [{ reason: '服务器繁忙（503）', count: 3 }]
+  })(path);
+});
+await UI.openAlbum('abc');
+assert.equal(document.getElementById('error-summary').hidden, false);
+
+document.getElementById('error-summary-list').children[0].click();
+await sleep(40);
+assert.equal(S.filter, 'failed');
+assert.equal(S.reasonFilter, '服务器繁忙（503）');
+const filtered = decodeURIComponent(paths[paths.length - 1]);
+assert.ok(filtered.includes('filter=failed'), filtered);
+assert.ok(filtered.includes('reason=服务器繁忙（503）'), filtered);
+assert.ok(document.getElementById('error-summary-list').children[0].className.includes('error-chip-active'));
+
+document.getElementById('error-summary-list').children[0].click();
+await sleep(40);
+assert.equal(S.reasonFilter, '', '再次点击应取消原因筛选');
+const cleared = decodeURIComponent(paths[paths.length - 1]);
+assert.ok(!cleared.includes('reason='), cleared);
+""")
+
+    def test_设置错误显示在抽屉内状态行(self):
+        run_checks(r"""
+UI.bindEvents();
+route(path => path === '/api/settings' ? new Error('配置文件损坏') : statePayload({}));
+await UI.openSettings();
+const status = document.getElementById('settings-status');
+assert.ok(status.textContent.includes('读取设置失败'), status.textContent);
+assert.ok(status.className.includes('error'), status.className);
+assert.equal(noticeText(), '', '设置错误不应写到被抽屉遮住的顶部提示');
+
+await UI.saveSettings();
+assert.ok(status.textContent.includes('请填写下载目录'), status.textContent);
+assert.ok(status.className.includes('error'));
 """)
