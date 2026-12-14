@@ -316,6 +316,53 @@ def make_server(config, store=None, host=None, port=None):
             store.close()
         raise
 
+    # 导出链接的文件名映射按 (album_id, data_version) 轻量缓存：翻页无需整册重算。
+    export_names_cache = {}
+    export_names_lock = threading.Lock()
+
+    def store_data_version():
+        """SQLite per-connection data_version；测试假库没有该属性时返回 None。"""
+        db = getattr(store, "_db", None)
+        if db is None:
+            return None
+        lock = getattr(store, "_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    row = db.execute("PRAGMA data_version").fetchone()
+            else:
+                row = db.execute("PRAGMA data_version").fetchone()
+        except Exception:
+            return None
+        return row[0] if row is not None else None
+
+    def invalidate_export_names(ident=None):
+        with export_names_lock:
+            if ident is None:
+                export_names_cache.clear()
+            else:
+                export_names_cache.pop(ident, None)
+
+    def export_names(ident):
+        version = store_data_version()
+        with export_names_lock:
+            cached = export_names_cache.get(ident)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        # 优先复用 coordinator 里已计算好的整册文件名缓存（版本一致时）。
+        shared = getattr(coordinator, "_names_by_album", None)
+        if isinstance(shared, dict) and getattr(coordinator, "_names_data_version", None) == version:
+            names = shared.get(ident)
+            if isinstance(names, dict):
+                with export_names_lock:
+                    export_names_cache[ident] = (version, names)
+                return names
+        # 整册扫描很慢；不持调度器锁。同进程写入由路由显式失效，外部提交靠版本号。
+        names = unique_names(store.list_files(ident))
+        with export_names_lock:
+            export_names_cache[ident] = (version, names)
+        return names
+
     def add_one(value):
         """Resolve one album/file link and persist it; returns the add summary."""
         ident, url = _album_target(value, config)
@@ -350,6 +397,7 @@ def make_server(config, store=None, host=None, port=None):
                 diff = {"total": len(album.files),
                         "added": len(current - before), "existing": len(current & before)}
             store.set_album_hidden(album.album_id, False)
+            invalidate_export_names(album.album_id)
             flows.album_dest(config, album, store=store)
             return {"album_id": album.album_id, "title": album.title,
                     "total": diff["total"], "new_files": diff["added"]}
@@ -412,6 +460,41 @@ def make_server(config, store=None, host=None, port=None):
         if hasattr(store, "query_file_ids"):
             return store.query_file_ids(ident, filter_by=filter_by, search=search)
         return _fallback_ids(store.list_files(ident), filter_by, search)
+
+    def resolve_target_ids(body, ident, *, allow_empty=False, require_path=False):
+        """统一解析 file_ids / select_matching 目标；两者互斥。"""
+        has_ids, has_match = "file_ids" in body, "select_matching" in body
+        if has_ids and has_match:
+            raise ValueError("file_ids 与 select_matching 只能给一个")
+        if has_match:
+            ids = matching_ids(ident, body["select_matching"])
+            if require_path:
+                records = {record.file_id: record for record in store.list_files(ident)}
+                ids = [i for i in ids if getattr(records.get(i), "local_path", None)]
+            if not ids and not allow_empty:
+                raise ValueError("当前筛选下没有可操作的文件")
+            return ids
+        ids = body.get("file_ids")
+        if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i for i in ids):
+            raise ValueError("file_ids 须为非空文件 id 数组")
+        ids = list(dict.fromkeys(ids))
+        if hasattr(store, "get_file"):
+            missing = [i for i in ids if store.get_file(ident, i) is None]
+            if missing:
+                raise ValueError("包含不属于此相册的文件")
+        elif set(ids) - {r.file_id for r in store.list_files(ident)}:
+            raise ValueError("包含不属于此相册的文件")
+        return ids
+
+    def mutable_ids(body, ident, *, require_path=False):
+        """批量就地操作前跳过排队中和正在处理的文件。"""
+        ids = resolve_target_ids(body, ident, require_path=require_path)
+        if "select_matching" in body:
+            blocked = busy_ids(ident)
+            ids = [i for i in ids if i not in blocked]
+            if not ids:
+                raise ValueError("当前筛选下没有可操作的文件")
+        return ids
 
     def settings_payload():
         data = {key: getattr(config, key) for key in sorted(EDITABLE_CONFIG_KEYS)}
@@ -591,43 +674,6 @@ def make_server(config, store=None, host=None, port=None):
             if len(values) != 1 or not re.fullmatch(r"[0-9]+", values[0]):
                 raise ValueError("since 须为非负整数且只能给一次")
             return int(values[0])
-
-        def file_ids(self, body, ident):
-            ids = body.get("file_ids")
-            if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i for i in ids):
-                raise ValueError("file_ids 须为非空文件 id 数组")
-            ids = list(dict.fromkeys(ids))
-            if hasattr(store, "get_file"):
-                missing = [i for i in ids if store.get_file(ident, i) is None]
-                if missing:
-                    raise ValueError("包含不属于此相册的文件")
-            elif set(ids) - {r.file_id for r in store.list_files(ident)}:
-                raise ValueError("包含不属于此相册的文件")
-            return ids
-
-        def target_ids(self, body, ident):
-            """两种指定目标的方式：file_ids 与跨页的 select_matching。"""
-            has_ids, has_match = "file_ids" in body, "select_matching" in body
-            if has_ids and has_match:
-                raise ValueError("file_ids 与 select_matching 只能给一个")
-            if has_match:
-                return matching_ids(ident, body["select_matching"])
-            return self.file_ids(body, ident)
-
-        def mutable_ids(self, body, ident, *, require_path=False):
-            """select_matching 批量操作前跳过排队中和正在处理的文件。"""
-            if "select_matching" not in body:
-                return self.file_ids(body, ident)
-            if "file_ids" in body:
-                raise ValueError("file_ids 与 select_matching 只能给一个")
-            blocked = busy_ids(ident)
-            ids = [i for i in matching_ids(ident, body["select_matching"]) if i not in blocked]
-            if require_path:
-                records = {record.file_id: record for record in store.list_files(ident)}
-                ids = [i for i in ids if getattr(records.get(i), "local_path", None)]
-            if not ids:
-                raise ValueError("当前筛选下没有可操作的文件")
-            return ids
 
         def setup(self):
             self._counted = False
@@ -822,9 +868,9 @@ def make_server(config, store=None, host=None, port=None):
                 item = asdict(record)
                 valid = _link_valid(record)
                 if valid and names is None:
-                    # 只有当前页确有“链接已生成”的记录才加载整册文件名，
-                    # 普通翻页不必全量读取数千条文件。
-                    names = unique_names(store.list_files(ident))
+                    # 只有当前页确有“链接已生成”的记录才取整册文件名，
+                    # 普通翻页不必全量读取数千条文件；结果按数据版本缓存复用。
+                    names = export_names(ident)
                 item.update(download_url=export.download_url(record, config, names) if valid else None,
                             last_error=_file_error(record.last_error),
                             queued=record.file_id in queued,
@@ -899,28 +945,39 @@ def make_server(config, store=None, host=None, port=None):
             except Exception as exc:
                 self.fail(exc)
 
-        def report_rate_limit(self, exc):
-            # A rate limit found while parsing still belongs to the shared gate:
-            # same backoff, same dispatch stop, same pause rule.
-            coordinator.register_rate_limit(getattr(exc, "retry_after", None))
-            seconds = max(1, math.ceil(coordinator.cooldown_remaining()))
+        def send_rate_limited(self, seconds):
             self.send_data(429, {"error": "被网站限速，已暂停派发新文件；建议等待 "
                                           f"{seconds} 秒后再添加相册", "retry_after": seconds})
+
+        def fetch_album(self, fetch):
+            """Run one album fetch and apply the shared pause/cooldown rules.
+
+            Returns (result, error, seconds): success has error None; a challenge
+            or rate limit updates scheduler state first and returns the caught
+            exception, with seconds set only for rate limits.
+            """
+            try:
+                return fetch(), None, None
+            except ChallengeRequired as exc:
+                # Parsing happens off the work queue; still pause everything
+                # through the scheduler so the UI shows the challenge reason.
+                coordinator.pause_for_challenge()
+                return None, exc, None
+            except RateLimited as exc:
+                coordinator.register_rate_limit(getattr(exc, "retry_after", None))
+                seconds = max(1, math.ceil(coordinator.cooldown_remaining()))
+                return None, exc, seconds
 
         def add_album_route(self, body):
             value = body.get("url")
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("请输入相册链接")
-            try:
-                result = add_one(value.strip())
-            except ChallengeRequired:
-                # Parsing happens off the work queue; still pause everything
-                # through the scheduler so the UI shows the challenge reason.
-                coordinator.pause_for_challenge()
-                raise
-            except RateLimited as exc:
-                self.report_rate_limit(exc)
-                return
+            result, error, seconds = self.fetch_album(lambda: add_one(value.strip()))
+            if error is not None:
+                if seconds is not None:
+                    self.send_rate_limited(seconds)
+                    return
+                raise error
             # 单个添加保持原有响应字段；批量添加另外给出数量摘要。
             self.send_data(200, {"album_id": result["album_id"], "title": result["title"]})
 
@@ -939,22 +996,21 @@ def make_server(config, store=None, host=None, port=None):
             added, errors, stopped = [], [], None
             for value in cleaned:
                 try:
-                    added.append(add_one(value))
+                    result, error, seconds = self.fetch_album(lambda: add_one(value))
                 except _CoolingDown as exc:
                     stopped = f"{exc}，已停止继续添加"
                     break
-                except ChallengeRequired:
-                    coordinator.pause_for_challenge()
-                    stopped = "网站要求人机验证，已暂停并停止继续添加"
-                    break
-                except RateLimited as exc:
-                    coordinator.register_rate_limit(getattr(exc, "retry_after", None))
-                    seconds = max(1, math.ceil(coordinator.cooldown_remaining()))
-                    stopped = (f"被网站限速，已暂停派发新文件；建议等待 {seconds} 秒后重试，"
-                               "已停止继续添加")
-                    break
                 except Exception as exc:
                     errors.append({"url": value, "error": _error_text(exc)})
+                    continue
+                if error is not None:
+                    if seconds is not None:
+                        stopped = (f"被网站限速，已暂停派发新文件；建议等待 {seconds} 秒后重试，"
+                                   "已停止继续添加")
+                    else:
+                        stopped = "网站要求人机验证，已暂停并停止继续添加"
+                    break
+                added.append(result)
             self.send_data(200, {"added": added, "errors": errors, "stopped_reason": stopped})
 
         def refresh_route(self, ident, url):
@@ -970,14 +1026,12 @@ def make_server(config, store=None, host=None, port=None):
                 finally:
                     client.session.close()
 
-            try:
-                fresh = resolve()
-            except ChallengeRequired:
-                coordinator.pause_for_challenge()
-                raise
-            except RateLimited as exc:
-                self.report_rate_limit(exc)
-                return
+            fresh, error, seconds = self.fetch_album(resolve)
+            if error is not None:
+                if seconds is not None:
+                    self.send_rate_limited(seconds)
+                    return
+                raise error
             fresh = Album(ident, fresh.title, fresh.url or url, fresh.files)
 
             def persist():
@@ -990,6 +1044,7 @@ def make_server(config, store=None, host=None, port=None):
                     current = {file.file_id for file in fresh.files}
                     diff = {"total": len(fresh.files),
                             "added": len(current - before), "existing": len(current & before)}
+                invalidate_export_names(ident)
                 return {"album_id": ident, "title": fresh.title, "total": diff["total"],
                         "added": diff["added"], "existing": diff["existing"]}
             self.send_data(200, coordinator.mutate(persist))
@@ -1111,16 +1166,14 @@ def make_server(config, store=None, host=None, port=None):
 
         def delete_files_route(self, body, ident):
             scope = {}
-            if "select_matching" in body:
-                if "file_ids" in body:
-                    raise ValueError("file_ids 与 select_matching 只能给一个")
-                blocked = busy_ids(ident)
-                ids = [i for i in matching_ids(ident, body["select_matching"]) if i not in blocked]
-                if not ids:
-                    return 0, "当前筛选下没有可操作的文件；磁盘上已下载的文件未删除"
+            if "select_matching" in body or "file_ids" in body:
+                ids = resolve_target_ids(body, ident, allow_empty=True)
+                if "select_matching" in body:
+                    blocked = busy_ids(ident)
+                    ids = [i for i in ids if i not in blocked]
+                    if not ids:
+                        return 0, "当前筛选下没有可操作的文件；磁盘上已下载的文件未删除"
                 scope["file_ids"] = ids
-            elif "file_ids" in body:
-                scope["file_ids"] = self.file_ids(body, ident)
             if "statuses" in body:
                 statuses = body["statuses"]
                 if (not isinstance(statuses, list) or not statuses
@@ -1130,6 +1183,7 @@ def make_server(config, store=None, host=None, port=None):
             if not scope:
                 raise ValueError("请指定要清除的文件 id 或状态")
             deleted = coordinator.purge_files(ident, **scope)
+            invalidate_export_names(ident)
             return deleted, f"已清除 {deleted} 条文件记录；磁盘上已下载的文件未删除"
 
         def dispatch(self, body):
@@ -1183,6 +1237,7 @@ def make_server(config, store=None, host=None, port=None):
                     return
                 if op == "purge":
                     deleted = coordinator.purge_album(ident)
+                    invalidate_export_names(ident)
                     message = f"已清除 {deleted} 条文件记录；磁盘上已下载的文件未删除"
                 else:
                     deleted, message = self.delete_files_route(body, ident)
@@ -1200,19 +1255,16 @@ def make_server(config, store=None, host=None, port=None):
             if op == "enqueue":
                 if body.get("action") not in ("download", "link"):
                     raise ValueError("action 须为 download 或 link")
-                ids = self.target_ids(body, ident)
+                ids = resolve_target_ids(body, ident)
                 self.send_data(200, coordinator.enqueue(ident, ids, body["action"]))
             elif op == "cancel-queue":
+                ids = resolve_target_ids(body, ident, allow_empty=True)
                 if "select_matching" in body:
-                    if "file_ids" in body:
-                        raise ValueError("file_ids 与 select_matching 只能给一个")
                     queued = queued_ids(ident)
-                    ids = [i for i in matching_ids(ident, body["select_matching"]) if i in queued]
+                    ids = [i for i in ids if i in queued]
                     if not ids:
                         self.send_data(200, {"cancelled": 0, "message": "当前筛选下没有排队中的文件"})
                         return
-                else:
-                    ids = self.file_ids(body, ident)
                 cancelled = coordinator.cancel_queued(ident, ids)
                 self.send_data(200, {"cancelled": cancelled,
                                      "message": f"已取消 {cancelled} 个排队中的文件"})
@@ -1227,7 +1279,9 @@ def make_server(config, store=None, host=None, port=None):
                 prune_failures(ident, [record.file_id for record in store.list_files(ident)])
                 self.send_data(200, {"cancelled": cancelled, "message": "已从列表移除，保留文件与记录"})
             elif op == "open-folder":
-                coordinator.mutate(lambda: flows.open_folder(flows.album_dest(config, album, store=store)))
+                # 只在调度锁内解析/绑定目标目录，打开系统资源管理器放在锁外。
+                dest = coordinator.mutate(lambda: flows.album_dest(config, album, store=store))
+                flows.open_folder(dest)
                 self.send_data(200, {"message": "已打开下载文件夹"})
             elif op == "check":
                 folder = body.get("folder")
@@ -1248,13 +1302,13 @@ def make_server(config, store=None, host=None, port=None):
                 cache = flows.prescan_folder(store, ident, folder)
                 self.send_data(200, coordinator.mutate(check, file_keys=keys))
             elif op == "handback":
-                ids = self.mutable_ids(body, ident)
+                ids = mutable_ids(body, ident)
                 updated = coordinator.mutate(lambda: flows.hand_back(store, ident, ids),
                                              file_keys=[(ident, i) for i in ids])
                 prune_failures(ident, ids)
                 self.send_data(200, {"updated": updated})
             elif op in ("skip", "mark-done"):
-                ids = self.mutable_ids(body, ident, require_path=op == "mark-done")
+                ids = mutable_ids(body, ident, require_path=op == "mark-done")
 
                 def change():
                     if op == "mark-done":
