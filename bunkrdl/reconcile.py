@@ -14,6 +14,8 @@ _TEMP_SUFFIXES = ('.xltd', '.td', '.part', '.aria2', '.crdownload', '.tmp')
 # A page starts like HTML, matching downloader.py; markup inside a payload does not.
 _HTML_STARTS = (b'<!doctype html', b'<html')
 _MEDIA_KINDS = ('image', 'video')
+_HEIC_BRANDS = (b'heic', b'heix', b'hevc', b'mif1', b'msf1')
+_AVIF_BRANDS = (b'avif', b'avis', b'mif1', b'msf1')
 # Words that only appear in a served error page, never in an image or a video.
 _ERROR_PAGE_WORDS = (b'error', b'not found', b'forbidden', b'denied', b'unauthorized',
                      b'expired', b'bad gateway', b'too many requests', b'cloudflare')
@@ -52,8 +54,10 @@ _MAGIC_CHECKS = {
     '.mpeg': lambda head: head.startswith((b'\x00\x00\x01\xba', b'\x00\x00\x01\xb3')),
     '.tif': lambda head: head.startswith((b'II\x2a\x00', b'MM\x00\x2a')),
     '.tiff': lambda head: head.startswith((b'II\x2a\x00', b'MM\x00\x2a')),
-    '.heic': lambda head: head[4:8] == b'ftyp' and b'heic' in head[8:32],
-    '.avif': lambda head: head[4:8] == b'ftyp' and b'avif' in head[8:32],
+    '.heic': lambda head: head[4:8] == b'ftyp' and any(brand in head[8:32]
+                                                      for brand in _HEIC_BRANDS),
+    '.avif': lambda head: head[4:8] == b'ftyp' and any(brand in head[8:32]
+                                                      for brand in _AVIF_BRANDS),
     '.jpg': lambda head: head.startswith(b'\xff\xd8\xff'),
     '.jpeg': lambda head: head.startswith(b'\xff\xd8\xff'),
     '.jfif': lambda head: head.startswith(b'\xff\xd8\xff'),
@@ -77,8 +81,6 @@ def content_check(path, record):
     with path.open('rb') as stream:
         head = stream.read(4096)
     lower = head.lower()
-    if b'maintenance' in lower:
-        return False, False
     stripped = lower.lstrip().removeprefix(b'\xef\xbb\xbf').lstrip()
     # Sizes can match an error page, so these run before the known-size pass.
     if stripped.startswith(_HTML_STARTS):
@@ -86,9 +88,11 @@ def content_check(path, record):
     ext = Path(record.name).suffix.lower()
     magic = _MAGIC_CHECKS.get(ext)
     if magic is not None and magic(head):
-        # A real media signature wins: payloads may legitimately contain markup
-        # or the word "error" after the header.
+        # A real media signature wins: payloads may legitimately contain markup,
+        # the word "error" or "maintenance" (EXIF/XMP) after the header.
         return True, False
+    if b'maintenance' in lower:
+        return False, False
     if record.kind in _MEDIA_KINDS:
         # A JSON body is an API error; printable text mentioning a failure is an
         # error page.  Both can happen to be exactly the size we expect.
@@ -96,7 +100,8 @@ def content_check(path, record):
             return False, False
         if _looks_like_text(stripped) and any(word in lower for word in _ERROR_PAGE_WORDS):
             return False, False
-    elif record.size is not None and _other_error_page(stripped):
+    elif _other_error_page(stripped):
+        # Also covers unknown-size "other" files, not only an expected size.
         return False, False
     if record.size is not None:
         return True, False
@@ -125,8 +130,18 @@ def reconcile(store, album_id, folder, requeue=True, *, dry_run=False, checks=No
     records = store.list_files(album_id)
     names = unique_names(records)
     # Never follow links or inspect nested directories.
-    entries = {p.name.casefold(): p for p in root.iterdir() if p.is_file() and not p.is_symlink()}
-    occupied = {p.name.casefold() for p in root.iterdir()}
+    entries = {}
+    occupied = set()
+    with os.scandir(root) as scan:
+        for entry in scan:
+            key = entry.name.casefold()
+            occupied.add(key)
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    entries[key] = Path(entry.path)
+            except OSError:
+                # An unreadable entry still occupies its name.
+                continue
     reserved = {name.casefold() for name in names.values()}
     owners = getattr(store, 'local_path_owners', None)
     if callable(owners):
@@ -146,16 +161,18 @@ def reconcile(store, album_id, folder, requeue=True, *, dry_run=False, checks=No
         return not (claimed.get(path_key(path), set()) - {(record.album_id, record.file_id)})
     result = ReconcileResult()
     checks = checks if checks is not None else {}
+    updates = []
 
     def checked(path, record):
         try:
             st = path.stat()
             key = (str(path), record.file_id, st.st_size, st.st_mtime_ns)
+            if key not in checks:
+                checks[key] = content_check(path, record)
+            return checks[key]
         except OSError:
-            return content_check(path, record)
-        if key not in checks:
-            checks[key] = content_check(path, record)
-        return checks[key]
+            # A single unreadable file must not abort the whole album check.
+            return False, False
 
     def complete(path, record):
         return (path is not None and available(path, record)
@@ -167,70 +184,85 @@ def reconcile(store, album_id, folder, requeue=True, *, dry_run=False, checks=No
         if record.status not in ('exported', 'failed', 'pending'):
             continue
         name = names[record.file_id]
-        candidates = []
-        # Treat CDN names as basenames, never as paths supplied by the server.
-        if record.cdn_name and '/' not in record.cdn_name and '\\' not in record.cdn_name:
-            candidates.append(record.cdn_name)
-        candidates.append(name)
-        base_candidates = list(dict.fromkeys(candidates))
-        if record.local_path:
-            previous = Path(record.local_path)
-            if previous.parent == root:
-                candidates.append(previous.name)
-        paths = [entries.get(candidate.casefold()) for candidate in candidates]
-        # Downloader collision suffixes are a fallback only when every exact
-        # name is absent, including the previously recorded local path.
-        duplicate_match = not any(path is not None for path in paths)
-        if duplicate_match:
-            for candidate in base_candidates:
-                base = Path(candidate)
-                for number in range(1, 10):
-                    candidates.extend(f'{base.stem}{suffix}{base.suffix}' for suffix in
-                                      (f' ({number})', f'({number})', f'_{number}'))
+        try:
+            candidates = []
+            # Treat CDN names as basenames, never as paths supplied by the server.
+            if record.cdn_name and '/' not in record.cdn_name and '\\' not in record.cdn_name:
+                candidates.append(record.cdn_name)
+            candidates.append(name)
+            base_candidates = list(dict.fromkeys(candidates))
+            if record.local_path:
+                previous = Path(record.local_path)
+                if previous.parent == root:
+                    candidates.append(previous.name)
             paths = [entries.get(candidate.casefold()) for candidate in candidates]
-        found = next((path for path in paths if complete(path, record)), None)
-        if found is not None:
-            unverified = checked(found, record)[1]
-            destination = found
-            if duplicate_match or (record.cdn_name and found.name.casefold() == record.cdn_name.casefold()):
-                destination = root / name
-                if destination.name.casefold() != found.name.casefold() and not dry_run:
-                    number = 2
-                    while destination.name.casefold() in occupied or not available(destination, record) or (
-                            destination.name.casefold() in reserved and destination.name != name):
-                        destination = root / _numbered(name, number)
-                        number += 1
-                    # POSIX rename replaces existing files; link/unlink avoids that race.
-                    if os.name == 'nt':
-                        found.rename(destination)
-                    else:
-                        os.link(found, destination)
-                        found.unlink()
-                    result.renamed.append((str(found), str(destination)))
-                    entries.pop(found.name.casefold())
-                    entries[destination.name.casefold()] = destination
-                    occupied.discard(found.name.casefold())
-                    occupied.add(destination.name.casefold())
-            claimed.setdefault(path_key(found if dry_run else destination), set()).add(
-                (record.album_id, record.file_id))
-            if dry_run:
+            # Downloader collision suffixes are a fallback only when every exact
+            # name is absent, including the previously recorded local path.
+            duplicate_match = not any(path is not None for path in paths)
+            if duplicate_match:
+                for candidate in base_candidates:
+                    base = Path(candidate)
+                    for number in range(1, 10):
+                        candidates.extend(f'{base.stem}{suffix}{base.suffix}' for suffix in
+                                          (f' ({number})', f'({number})', f'_{number}'))
+                paths = [entries.get(candidate.casefold()) for candidate in candidates]
+            found = next((path for path in paths if complete(path, record)), None)
+            if found is not None:
+                unverified = checked(found, record)[1]
+                destination = found
+                if duplicate_match or (record.cdn_name and found.name.casefold() == record.cdn_name.casefold()):
+                    destination = root / name
+                    if destination.name.casefold() != found.name.casefold() and not dry_run:
+                        number = 2
+                        while destination.name.casefold() in occupied or not available(destination, record) or (
+                                destination.name.casefold() in reserved and destination.name != name):
+                            destination = root / _numbered(name, number)
+                            number += 1
+                        # POSIX rename replaces existing files; link/unlink avoids that race.
+                        if os.name == 'nt':
+                            found.rename(destination)
+                        else:
+                            os.link(found, destination)
+                            found.unlink()
+                        result.renamed.append((str(found), str(destination)))
+                        entries.pop(found.name.casefold())
+                        entries[destination.name.casefold()] = destination
+                        occupied.discard(found.name.casefold())
+                        occupied.add(destination.name.casefold())
+                claimed.setdefault(path_key(found if dry_run else destination), set()).add(
+                    (record.album_id, record.file_id))
+                if dry_run:
+                    continue
+                if unverified:
+                    updates.append((album_id, record.file_id,
+                                    dict(local_path=str(destination),
+                                         last_error='内容无法确认，请打开检查后手动标为完成')))
+                    result.unverified.append(record.file_id)
+                    continue
+                updates.append((album_id, record.file_id,
+                                dict(status='done', local_path=str(destination),
+                                     last_error=None)))
+                result.completed.append(record.file_id)
                 continue
-            if unverified:
-                store.update_file(album_id, record.file_id, local_path=str(destination),
-                                  last_error='内容无法确认，请打开检查后手动标为完成')
-                result.unverified.append(record.file_id)
-                continue
-            store.update_file(album_id, record.file_id, status='done',
-                              local_path=str(destination), last_error=None)
-            result.completed.append(record.file_id)
-            continue
-        present = any(path is not None for path in paths) or any(
-            candidate.casefold() + suffix in entries
-            for candidate in candidates for suffix in _TEMP_SUFFIXES)
-        category = result.mismatched if present else result.missing
-        category.append(record.file_id)
-        if requeue and not dry_run:
-            store.update_file(album_id, record.file_id, status='pending', link_url=None,
-                              link_expires=None, last_error='文件不完整或大小不符' if present else '文件缺失')
-            result.requeued.append(record.file_id)
+            present = any(path is not None for path in paths) or any(
+                candidate.casefold() + suffix in entries
+                for candidate in candidates for suffix in _TEMP_SUFFIXES)
+            category = result.mismatched if present else result.missing
+            category.append(record.file_id)
+            if requeue and not dry_run:
+                updates.append((album_id, record.file_id,
+                                dict(status='pending', link_url=None, link_expires=None,
+                                     last_error='文件不完整或大小不符' if present else '文件缺失')))
+                result.requeued.append(record.file_id)
+        except OSError:
+            # stat/read/rename failures are per-file problems, not album failures.
+            result.mismatched.append(record.file_id)
+            if requeue and not dry_run:
+                updates.append((album_id, record.file_id,
+                                dict(status='pending', link_url=None, link_expires=None,
+                                     last_error='文件无法访问或重命名失败')))
+                result.requeued.append(record.file_id)
+    if updates:
+        # One transaction for the whole album instead of one write per file.
+        store.update_files(updates)
     return result

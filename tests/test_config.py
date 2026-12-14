@@ -37,8 +37,29 @@ class DefaultHomeTests(unittest.TestCase):
     def test_new_preferred_when_both_exist(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".workhub" / "bunkrdl").mkdir(parents=True)
+            new = Path(tmp) / ".bunkrdl"
+            new.mkdir()
+            (new / "state.db").write_bytes(b"x")
+            self.assertEqual(self._home(tmp), new)
+
+    def test_empty_new_directory_falls_back_to_legacy_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / ".workhub" / "bunkrdl"
+            legacy.mkdir(parents=True)
+            (legacy / "state.db").write_bytes(b"x")
             (Path(tmp) / ".bunkrdl").mkdir()
-            self.assertEqual(self._home(tmp), Path(tmp) / ".bunkrdl")
+            self.assertEqual(self._home(tmp), legacy)
+
+    def test_new_config_or_state_file_wins_over_legacy(self):
+        for name in ("state.db", "config.toml"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                legacy = Path(tmp) / ".workhub" / "bunkrdl"
+                legacy.mkdir(parents=True)
+                (legacy / "state.db").write_bytes(b"x")
+                new = Path(tmp) / ".bunkrdl"
+                new.mkdir()
+                (new / name).write_bytes(b"x")
+                self.assertEqual(self._home(tmp), new)
 
 
 class ConfigOverridesTests(unittest.TestCase):
@@ -73,6 +94,45 @@ class ConfigOverridesTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(self.path.read_text(encoding="utf-8")), updates)
         for key, value in updates.items():
             self.assertEqual(getattr(saved, key), value)
+
+    def test_paths_use_the_current_environment_per_instance(self):
+        from bunkrdl.config import Config
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            with patch.dict(os.environ, {"BUNKRDL_HOME": first}):
+                one = Config()
+            with patch.dict(os.environ, {"BUNKRDL_HOME": second}):
+                two = Config()
+            self.assertEqual(Path(one.state_db), Path(first) / "state.db")
+            self.assertEqual(Path(two.state_db), Path(second) / "state.db")
+            self.assertEqual(Path(one.download_root), Path.home() / "Downloads" / "bunkr")
+
+    def test_defaults_are_not_persisted_and_bare_keys_are_used(self):
+        saved = save_config_overrides({"read_timeout": 60, "web_port": 12345})
+        text = self.path.read_text(encoding="utf-8")
+        data = tomllib.loads(text)
+        self.assertNotIn("read_timeout", data)
+        self.assertEqual(data, {"web_port": 12345})
+        self.assertIn("web_port = 12345", text)
+        self.assertEqual(saved.read_timeout, 60.0)
+        self.assertEqual(saved.web_port, 12345)
+
+    def test_existing_default_override_is_dropped_on_next_save(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text('read_timeout = 60.0\nweb_port = 12345\n', encoding="utf-8")
+        saved = save_config_overrides({"image_concurrency": 4})
+        data = tomllib.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(data, {"web_port": 12345, "image_concurrency": 4})
+        self.assertEqual((saved.read_timeout, saved.web_port, saved.image_concurrency),
+                         (60.0, 12345, 4))
+
+    def test_dotted_unknown_keys_stay_quoted(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text('"unknown.key" = true\n', encoding="utf-8")
+        save_config_overrides({"web_port": 12345})
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn('"unknown.key" = true', text)
+        self.assertIn("web_port = 12345", text)
+        self.assertEqual(tomllib.loads(text), {"unknown.key": True, "web_port": 12345})
 
     def test_existing_known_and_unknown_values_survive_atomic_replace(self):
         explicit = self.home / "custom.toml"

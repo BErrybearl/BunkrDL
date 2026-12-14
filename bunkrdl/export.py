@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import math
 import os
 import sqlite3
@@ -21,6 +22,20 @@ from .worktypes import FAILED, INTERRUPTED, OK, ItemResult, WorkContext
 
 # Kept as a module-level alias: callers may still import export._detail.
 _detail = error_detail
+
+
+def _resolve_link(client, record, stop_event):
+    """Pass stop_event when the client accepts it; simple fakes may not."""
+    resolve = client.resolve
+    try:
+        parameters = inspect.signature(resolve).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if 'stop_event' in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()):
+        return resolve(record, stop_event=stop_event)
+    return resolve(record)
 
 
 def _named_url(url, name):
@@ -63,7 +78,7 @@ def generate_link_once(ctx: WorkContext, album_id, file_id) -> ItemResult:
         return ItemResult(FAILED, 'not_found', '文件不存在，请重新添加相册')
     ctx.store.update_file(album_id, file_id, attempts=record.attempts + 1)
     try:
-        link = ctx.client.resolve(record)
+        link = _resolve_link(ctx.client, record, ctx.stop_event)
         remaining = None if link.expires_at is None else link.expires_at - time.time()
         if remaining is None or not math.isfinite(remaining):
             raise BunkrError('下载链接有效期未知，请重新获取下载链接')
@@ -230,6 +245,14 @@ def export_links(client, store, album_id, out_dir, config, kinds=('video',),
                             if link.expires_at is not None and link.expires_at - now < 600]
                 if not rejected:
                     return True
+                # Keep the database consistent with the failed result: a staged but
+                # rejected signature must not remain "exported" in the store.
+                store.update_files([
+                    (album_id, record.file_id,
+                     dict(status='failed',
+                          last_error='签名剩余不足 10 分钟，请重新生成下载链接',
+                          link_url=None, link_expires=None))
+                    for record, _ in rejected])
                 for record, _ in rejected:
                     result.failed += 1
                     failure(record, '签名剩余不足 10 分钟，请重新生成下载链接')
