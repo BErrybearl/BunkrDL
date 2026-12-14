@@ -4,10 +4,13 @@ import tempfile
 
 os.environ['BUNKRDL_HOME'] = os.path.join(tempfile.gettempdir(), f'bunkrdl-tests-{os.getpid()}')
 
+import contextlib
 import errno
+import json
 import socket
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -36,11 +39,35 @@ class FakeServer:
         self.close_count += 1
 
 
-def free_listener():
-    listener = socket.socket()
-    listener.bind(('127.0.0.1', 0))
-    listener.listen()
-    return listener
+@contextlib.contextmanager
+def settings_service(payload=None):
+    """A local HTTP service with the real settings shape (or a wrong one)."""
+    body = json.dumps(payload if payload is not None else {
+        'state_db': 'db', 'config_path': 'config.toml'}).encode('utf-8')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != '/api/settings':
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    service = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=service.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield service
+    finally:
+        service.shutdown()
+        service.server_close()
+        thread.join(2)
 
 
 class Contracts(unittest.TestCase):
@@ -86,12 +113,30 @@ class Contracts(unittest.TestCase):
         instance.acquire()
         self.addCleanup(instance.close)
         self.assertIsNone(instance.existing_url())
-        with free_listener() as listener:
-            port = listener.getsockname()[1]
+        with settings_service() as service:
+            port = service.server_port
             instance.write_endpoint(port)
             self.assertEqual(instance.existing_url(), f'http://127.0.0.1:{port}/')
-        # Listener closed: the recorded endpoint is stale.
+        # Service closed: the recorded endpoint is stale.
         self.assertIsNone(instance.existing_url())
+
+    def test_instance_endpoint_rejects_non_bunkrdl_service(self):
+        instance = launcher.AppInstance(self.config.state_db)
+        instance.acquire()
+        self.addCleanup(instance.close)
+        with settings_service({'hello': 'world'}) as service:
+            instance.write_endpoint(service.server_port)
+            self.assertIsNone(instance.existing_url())
+
+    def test_existing_url_short_retry_waits_for_endpoint_write(self):
+        instance = launcher.AppInstance(self.config.state_db)
+        with patch.object(instance, 'existing_url',
+                          side_effect=[None, None, 'http://127.0.0.1:9999/']) as probe, \
+                patch.object(launcher.time, 'sleep') as sleep:
+            self.assertEqual(instance.wait_existing_url(retries=3, delay=0.2),
+                             'http://127.0.0.1:9999/')
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
 
     def test_instance_close_removes_endpoint_and_lock(self):
         instance = launcher.AppInstance(self.config.state_db)
@@ -191,8 +236,8 @@ class Contracts(unittest.TestCase):
         first = launcher.AppInstance(self.config.state_db)
         first.acquire()
         self.addCleanup(first.close)
-        with free_listener() as listener:
-            port = listener.getsockname()[1]
+        with settings_service() as service:
+            port = service.server_port
             first.write_endpoint(port)
             opened = []
             with patch.object(launcher, 'bind_server') as bind, \
@@ -208,7 +253,8 @@ class Contracts(unittest.TestCase):
         self.addCleanup(first.close)
         first.write_endpoint(18768)  # nothing listens on this port
         with patch.object(launcher, 'bind_server') as bind, \
-                patch.object(launcher, 'notify') as notify:
+                patch.object(launcher, 'notify') as notify, \
+                patch.object(launcher.time, 'sleep'):
             self.assertEqual(launcher.run(self.config, opener=Mock()), 0)
         bind.assert_not_called()
         notify.assert_called_once()
@@ -219,7 +265,8 @@ class Contracts(unittest.TestCase):
     def test_startup_job_busy_notifies_and_releases_instance(self):
         with JobLock(self.config.state_db):
             with patch.object(launcher, 'bind_server') as bind, \
-                    patch.object(launcher, 'notify') as notify:
+                    patch.object(launcher, 'notify') as notify, \
+                    patch.object(launcher.time, 'sleep'):
                 self.assertEqual(launcher.run(self.config, opener=Mock()), 1)
             bind.assert_not_called()
             notify.assert_called_once()

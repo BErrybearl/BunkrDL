@@ -52,6 +52,8 @@ def album_url(value, config):
     domain = config.domains[0].rstrip("/")
     if not domain.startswith(("http://", "https://")):
         domain = "https://" + domain
+    if ident.startswith("file-"):
+        return f"{domain}/f/{ident[5:]}"
     return f"{domain}/a/{ident}"
 
 

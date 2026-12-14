@@ -103,7 +103,8 @@ def fake_modules(store):
     download_url = Mock(side_effect=lambda record, config, names=None:
                         f"https://cdn.test/{record.file_id}?n={record.name}")
     specs = {"resolver": {"BunkrClient": Mock(return_value=client)},
-             "store": {"Store": Mock(return_value=store)},
+             "store": {"Store": Mock(return_value=store),
+                       "_path_key": lambda path: os.path.normcase(os.path.normpath(str(path)))},
              "downloader": {"run_queue": Mock(return_value=QueueResult(done=1))},
              "export": {"export_links": Mock(return_value=ExportResult(exported=1, out_dir="输出目录")),
                         "download_url": download_url},
@@ -438,6 +439,12 @@ class LegacyCommandTests(CliTestCase):
         self.modules['bunkrdl.store'].Store.assert_called_once_with(db)
         cli.load_config.assert_called_once_with("cfg.toml")
         self.assertTrue(self.store.closed)
+
+    def test_album_url_keeps_file_ids_on_the_file_path(self):
+        self.assertEqual(cli.album_url('file-slug', self.config), 'https://bunkr.cr/f/slug')
+        self.assertEqual(cli.album_url('abc', self.config), 'https://bunkr.cr/a/abc')
+        self.assertEqual(cli.album_url('https://bunkr.cr/f/slug', self.config),
+                         'https://bunkr.cr/f/slug')
 
     def test_list_without_resolver_prints_chinese_status(self):
         self.assertEqual(self.run_cli("list")[0], 0)

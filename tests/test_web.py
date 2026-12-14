@@ -8,6 +8,7 @@ os.environ["BUNKRDL_HOME"] = os.path.join(tempfile.gettempdir(), f"bunkrdl-tests
 
 import contextlib
 import copy
+import http.client
 import io
 import json
 import re
@@ -24,11 +25,13 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import bunkrdl
+import bunkrdl.downloader
 from bunkrdl.config import Config, EDITABLE_CONFIG_KEYS, load_config
 from bunkrdl.models import (Album, AlbumFile, AlbumSummary, ChallengeRequired, FileRecord,
                             JobBusy, RateLimited, ReconcileResult)
 from bunkrdl.store import Store
-from bunkrdl.web import PAGE, _BODY_LIMIT, load_page, make_server
+from bunkrdl.web import (PAGE, _BODY_LIMIT, _MAX_CONNECTIONS, _MAX_SSE_CONNECTIONS,
+                         load_page, make_server)
 from bunkrdl.worktypes import Busy, EnqueueResult, INTERRUPTED, ItemResult, WorkItem
 
 
@@ -230,6 +233,136 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.request('/api/state?since='+query)[0], 400)
         self.store.records[0].status = 'done'
         self.assertEqual(self.request('/api/state')[1]['albums'][0]['percent'], 33)
+
+    def test_state_passes_gate_health_and_deferred_and_shows_cooling(self):
+        self.q.data.update(gate={'cooling': True, 'remaining': 30},
+                           host_health={'cdn.example': {'dead': True}},
+                           deferred={'abc': 2}, queued=1, queued_by_album={'abc': 1})
+        status, data = self.request('/api/state')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['gate'], {'cooling': True, 'remaining': 30})
+        self.assertEqual(data['host_health'], {'cdn.example': {'dead': True}})
+        self.assertEqual(data['deferred'], {'abc': 2})
+        self.assertEqual(data['albums'][0]['status'], '冷却中')
+        self.q.data.update(paused=True, queued=1)
+        self.assertEqual(self.request('/api/state')[1]['albums'][0]['status'], '已暂停')
+
+    def test_failed_files_can_be_filtered_by_translated_reason(self):
+        status, data = self.request('/api/albums/abc?filter=failed&reason=' + quote('连接超时'))
+        self.assertEqual(status, 200)
+        self.assertEqual([item['file_id'] for item in data['files']], ['2'])
+        self.assertEqual((data['total_filtered'], data['total']), (1, 3))
+        self.assertEqual(data['error_summary'], [{'reason': '连接超时', 'count': 1}])
+        data = self.request('/api/albums/abc?filter=failed&reason=' + quote('服务器繁忙（503）'))[1]
+        self.assertEqual(data['files'], [])
+        self.assertEqual(data['total_filtered'], 0)
+        self.assertEqual(self.request('/api/albums/abc?reason=a&reason=b')[0], 400)
+
+    def test_queue_listing_enriches_titles_and_names(self):
+        self.store.work = [WorkItem(1, 'abc', '1', 'download', 1),
+                           WorkItem(2, 'other', '1', 'link', 2)]
+        status, data = self.request('/api/queue')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['total'], 2)
+        self.assertEqual([(item['album_title'], item['name']) for item in data['items']],
+                         [('相册 abc', '同名.jpg'), ('相册 other', '其他.jpg')])
+        self.q.list_queue = Mock(return_value=[
+            {'work_id': 9, 'album_id': 'abc', 'file_id': '1', 'action': 'link',
+             'state': 'queued', 'name': '队列里的名字', 'album_title': '队列相册'}])
+        data = self.request('/api/queue')[1]
+        self.q.list_queue.assert_called_once_with(limit=200)
+        self.assertEqual(data, {'items': [{'work_id': 9, 'album_id': 'abc', 'file_id': '1',
+                                           'action': 'link', 'state': 'queued',
+                                           'name': '队列里的名字', 'album_title': '队列相册'}],
+                                 'total': 1})
+
+    def test_queue_cancel_all_or_one_album(self):
+        self.store.work = [WorkItem(1, 'abc', '1', 'download', 1),
+                           WorkItem(2, 'other', '1', 'download', 2)]
+        self.q.cancel_queued = Mock(side_effect=lambda ident, ids: len(ids))
+        status, data = self.request('/api/queue/cancel', {'all': True})
+        self.assertEqual((status, data['cancelled']), (200, 2))
+        self.assertEqual(sorted(tuple(call.args) for call in self.q.cancel_queued.call_args_list),
+                         [('abc', ['1']), ('other', ['1'])])
+        self.q.cancel_queued.reset_mock()
+        status, data = self.request('/api/queue/cancel', {'album_id': 'other'})
+        self.assertEqual((status, data['cancelled']), (200, 1))
+        self.q.cancel_queued.assert_called_once_with('other', ['1'])
+        self.store.work = []
+        status, data = self.request('/api/queue/cancel', {'all': True})
+        self.assertEqual((status, data['cancelled']), (200, 0))
+        for body in ({}, {'all': False}, {'all': True, 'album_id': 'abc'},
+                     {'album_id': ''}, {'album_id': 1}, {'all': 'yes'}):
+            self.assertEqual(self.request('/api/queue/cancel', body)[0], 400)
+
+    def test_dismiss_pause_prefers_coordinator_then_falls_back(self):
+        self.q.data.update(paused=True, pause_kind='failures', queued=0)
+        status, data = self.request('/api/queue/dismiss-pause', {})
+        self.assertEqual(status, 200)
+        self.assertFalse(data['state']['paused'])
+        self.q.data.update(paused=True, pause_kind='failures', queued=1)
+        data = self.request('/api/queue/dismiss-pause', {})[1]
+        self.assertTrue(data['state']['paused'])
+        custom = {'paused': False, 'manual': True, 'queued': 0}
+        self.q.dismiss_auto_pause = Mock(return_value=custom)
+        data = self.request('/api/queue/dismiss-pause', {})[1]
+        self.assertEqual(data['state'], custom)
+        self.q.dismiss_auto_pause.assert_called_once_with()
+
+    def test_hosts_clear_prefers_coordinator_then_downloader(self):
+        with patch('bunkrdl.downloader.clear_host_health') as clear:
+            status, data = self.request('/api/hosts/clear', {})
+            self.assertEqual((status, data['ok']), (200, True))
+            clear.assert_called_once_with(None)
+        self.q.data['host_health'] = {'cdn.example': {'dead': True}}
+        with patch('bunkrdl.downloader.clear_host_health') as clear:
+            data = self.request('/api/hosts/clear', {'host': ' cdn.example '})[1]
+            clear.assert_called_once_with('cdn.example')
+        self.assertEqual(data['host_health'], {'cdn.example': {'dead': True}})
+        self.q.clear_host_health = Mock(return_value={'cdn.example': {'ok': True}})
+        data = self.request('/api/hosts/clear', {'host': 'cdn.example'})[1]
+        self.q.clear_host_health.assert_called_once_with('cdn.example')
+        self.assertEqual(data['host_health'], {'cdn.example': {'ok': True}})
+        self.assertEqual(self.request('/api/hosts/clear', {'host': 3})[0], 400)
+
+    def test_successful_file_changes_prune_old_failures(self):
+        self.q.prune_failure = Mock()
+        target = Path(self.tmp.name) / 'confirmed.jpg'
+        target.write_bytes(b'confirmed')
+        self.store.records[0].local_path = str(target)
+        self.assertEqual(self.request('/api/albums/abc/mark-done', {'file_ids': ['1']})[0], 200)
+        self.assertEqual(self.request('/api/albums/abc/skip', {'file_ids': ['2']})[0], 200)
+        self.assertEqual(self.request('/api/albums/abc/handback', {'file_ids': ['3']})[0], 200)
+        self.assertEqual(self.request('/api/albums/abc/remove', {})[0], 200)
+        self.assertEqual([entry.args for entry in self.q.prune_failure.call_args_list],
+                         [('abc', ['1']), ('abc', ['2']), ('abc', ['3']),
+                          ('abc', ['1', '2', '3'])])
+
+    def test_idle_shutdown_waits_for_inflight_requests(self):
+        self.server._inflight = 1
+        self.server._seen_client = True
+        self.server._last_empty_at = time.monotonic() - 100
+        self.assertFalse(self.server.should_idle_shutdown(idle_timeout=1, startup_grace=1))
+        self.server._inflight = 0
+        self.assertTrue(self.server.should_idle_shutdown(idle_timeout=1, startup_grace=1))
+        self.q.data.update(queued=1)
+        self.assertFalse(self.server.should_idle_shutdown(idle_timeout=1, startup_grace=1))
+
+    def test_keepalive_uses_separate_slots_from_normal_api(self):
+        self.assertLess(_MAX_SSE_CONNECTIONS, _MAX_CONNECTIONS)
+        for _ in range(_MAX_CONNECTIONS):
+            self.assertTrue(self.server.slots.acquire(timeout=1))
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        self.addCleanup(conn.close)
+        try:
+            conn.request('GET', '/api/keepalive')
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertIn(b'connected', response.readline())
+            response.close()
+        finally:
+            for _ in range(_MAX_CONNECTIONS):
+                self.server.slots.release()
 
     def test_detail_has_valid_links_and_album_scoped_ownership(self):
         self.store.work = [WorkItem(1, 'abc', '1', 'download', 1), WorkItem(2, 'other', '2', 'download', 2)]
@@ -761,6 +894,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         for key in EDITABLE_CONFIG_KEYS:
             self.assertIn(key, data)
+        self.assertEqual(set(data['defaults']), set(EDITABLE_CONFIG_KEYS))
+        self.assertEqual(data['defaults']['image_concurrency'], 2)
         self.assertEqual(data['state_db'], self.config.state_db)
         self.assertTrue(data['config_path'].endswith('config.toml'))
         config_file = Path(self.tmp.name) / 'config.toml'
@@ -814,7 +949,7 @@ class WebTests(unittest.TestCase):
             for config in (applied, loaded, self.config):
                 self.assertEqual(getattr(config, key), value)
 
-    def test_settings_busy_keeps_existing_file_and_config(self):
+    def test_settings_busy_keeps_saved_file_and_runtime(self):
         config_file = Path(self.tmp.name) / 'config.toml'
         original = 'image_concurrency = 2\n'
         config_file.write_text(original, encoding='utf-8')
@@ -822,11 +957,12 @@ class WebTests(unittest.TestCase):
         self.q.apply_runtime_config = Mock(side_effect=JobBusy('忙'))
         with patch('bunkrdl.web.config_path', return_value=config_file):
             self.assertEqual(self.request('/api/settings', {'image_concurrency': 4})[0], 409)
-        self.assertEqual(config_file.read_text(encoding='utf-8'), original)
+        # 新顺序先写 TOML：运行期应用失败也不回滚已持久化的设置。
+        self.assertEqual(load_config(config_file).image_concurrency, 4)
         self.assertEqual(self.config.image_concurrency, 2)
         self.assertEqual(self.q.snapshot(), initial)
 
-    def test_settings_restores_runtime_if_config_write_fails(self):
+    def test_settings_write_failure_keeps_runtime_untouched(self):
         config_file = Path(self.tmp.name) / 'config.toml'
         self.q.apply_runtime_config = Mock()
         with (patch('bunkrdl.web.config_path', return_value=config_file),
@@ -834,14 +970,12 @@ class WebTests(unittest.TestCase):
             status, _ = self.request('/api/settings', {'image_concurrency': 5,
                                                        'web_request_interval': 1.2})
         self.assertEqual(status, 500)
-        changed, restored = [call.args[0] for call in self.q.apply_runtime_config.call_args_list]
-        self.assertEqual((changed.image_concurrency, changed.web_request_interval), (5, 1.2))
-        self.assertEqual(restored.image_concurrency, self.q.data['lanes']['image']['setting'])
-        self.assertEqual(restored.web_request_interval, self.config.web_request_interval)
+        self.q.apply_runtime_config.assert_not_called()
         self.assertEqual(self.config.image_concurrency, 2)
+        self.assertEqual(self.config.web_request_interval, 0.7)
         self.assertFalse(config_file.exists())
 
-    def test_settings_rolls_back_legacy_lane_when_second_update_fails(self):
+    def test_settings_saved_before_legacy_lane_update_fails(self):
         config_file = Path(self.tmp.name) / 'config.toml'
         set_concurrency = self.q.set_concurrency
 
@@ -855,9 +989,11 @@ class WebTests(unittest.TestCase):
         with patch('bunkrdl.web.config_path', return_value=config_file):
             self.assertEqual(self.request('/api/settings', {'image_concurrency': 4,
                                                             'video_concurrency': 2})[0], 409)
-        self.assertFalse(config_file.exists())
+        self.assertTrue(config_file.exists())
+        loaded = load_config(config_file)
+        self.assertEqual((loaded.image_concurrency, loaded.video_concurrency), (4, 2))
         self.assertEqual(self.config.image_concurrency, 2)
-        self.assertEqual(self.q.data['lanes']['image']['setting'], 3)
+        self.assertEqual(self.q.data['lanes']['image']['setting'], 4)
 
     def test_shutdown_endpoint_pauses_and_stops_the_server(self):
         status, data = self.request('/api/server/shutdown', {})
@@ -917,6 +1053,9 @@ class WebTests(unittest.TestCase):
         self.q.data['queued'] = 0
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
+        # 空闲看门狗退出前与“关闭服务”一样先暂停调度器。
+        self.assertTrue(self.q.data['paused'])
+        self.assertEqual(self.q.data['pause_kind'], 'user')
 
 
 class PagedAlbumApiTests(unittest.TestCase):
