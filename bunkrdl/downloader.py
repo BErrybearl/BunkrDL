@@ -59,7 +59,12 @@ def host_dead_remaining(host, *, now=None):
 
 
 def note_host_stall(host, *, now=None):
-    """Count a zero-byte body timeout; True once the host is marked dead."""
+    """Count a zero-byte body timeout; True once the host is marked dead.
+
+    An expired dead mark is not evidence about the current run: counting from
+    zero keeps one late timeout from immediately re-blocking the node for the
+    whole TTL again.
+    """
     if not host:
         return False
     now = time.monotonic() if now is None else now
@@ -67,11 +72,26 @@ def note_host_stall(host, *, now=None):
         stalls, deadline = _HOST_HEALTH.get(host, (0, 0.0))
         if deadline > now:
             return True
+        if deadline > 0:
+            stalls, deadline = 0, 0.0
         stalls += 1
         if stalls >= HOST_STALL_LIMIT:
             deadline = now + HOST_DEAD_TTL
         _HOST_HEALTH[host] = (stalls, deadline)
         return deadline > now
+
+
+def host_health_snapshot(*, now=None):
+    """Current dead CDN nodes, longest remaining mark first (for the web UI)."""
+    now = time.monotonic() if now is None else now
+    wall_now = time.time()
+    with _HOST_LOCK:
+        rows = [{'host': host, 'stalls': stalls,
+                 'remaining': round(max(0.0, deadline - now), 1),
+                 'dead_until': wall_now + max(0.0, deadline - now)}
+                for host, (stalls, deadline) in _HOST_HEALTH.items()
+                if deadline > now]
+    return sorted(rows, key=lambda row: row['remaining'], reverse=True)
 
 
 def clear_host_health(host=None):
@@ -305,15 +325,22 @@ def _body_response(transport, url, headers, config, throttle, stop_event):
             tag_error(error, STAGE_BODY, url)
             log_request(STAGE_BODY, 'GET', url, error=error, started=started, seq=seq,
                         config=config)
-            # No headers means no body byte was served. Two such timeouts on the
+            # No headers means no body byte was served. Two read timeouts on the
             # same host mean the node is blackholing downloads, so report it as a
             # host fault and let the scheduler skip the node instead of retrying.
-            if isinstance(error, requests.Timeout):
+            # A connect timeout is a different fault (no route/proxy), never a
+            # dead CDN node.
+            if (isinstance(error, requests.ReadTimeout)
+                    and not isinstance(error, requests.ConnectTimeout)):
                 host = urlsplit(url).hostname or ''
                 if note_host_stall(host):
                     raise HostUnavailable(
                         f'CDN 节点无响应：{host}，已暂时跳过该节点上的文件', host=host) from error
             raise
+        host = urlsplit(url).hostname or ''
+        # Any response at all (headers included) proves this hop's node answers;
+        # a stale dead mark from an earlier stall must not skip its files.
+        clear_host_health(host)
         with response:
             log_request(STAGE_BODY, 'GET', url, status=response.status_code,
                         retry_after=response.headers.get('Retry-After'),
@@ -385,10 +412,6 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
         if stop_event is not None and stop_event.is_set():
             raise DownloadStopped()
         partial, metadata, owner = _partial_paths(target, record)
-        # An album's files sit on one CDN node. If that node is already known to
-        # blackhole, skip resolving this file and fail it fast with the same
-        # clear reason; a later retry re-resolves once the mark expires.
-        _skip_dead_host(_ALBUM_HOST.get(record.album_id), record.album_id)
         try:
             link = _resolve(client, record, stop_event)
         except Exception as error:
@@ -400,6 +423,8 @@ def download_file(client, store, record, dest_dir, config, on_event=None,
             raise
         _update(store, record, cdn_name=link.cdn_name, link_url=link.url, link_expires=link.expires_at)
         host = urlsplit(link.url).hostname or ''
+        # The resolved link names the real CDN node; only that node's health may
+        # skip this file. The album hint is kept for clear_host_health callers.
         with _HOST_LOCK:
             _ALBUM_HOST[record.album_id] = host
         _skip_dead_host(host, record.album_id)

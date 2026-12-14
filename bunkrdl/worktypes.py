@@ -49,6 +49,7 @@ class ItemResult:
     error_kind: Optional[str] = None  # messages.ERROR_KINDS when FAILED
     message: Optional[str] = None     # Chinese reason (messages.describe_error)
     retry_after: Optional[float] = None
+    host: Optional[str] = None        # CDN node that failed, for host-level deferral
 
 
 @dataclass

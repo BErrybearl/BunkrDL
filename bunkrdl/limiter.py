@@ -90,10 +90,20 @@ class RateLimitGate:
         self.until = 0.0
         self.streak = 0
         self.probe = False
+        # Bumped whenever the streak is reset on purpose (user continue). A
+        # rate-limit result produced before that must not add to the new streak.
+        self.epoch = 0
+        self.started_at = None
+        self.pause_after = None
 
     def set_base(self, base):
         with self._lock:
             self.base = _seconds(base)
+
+    def set_pause_after(self, value):
+        """Only for snapshot display; the coordinator owns the actual pause."""
+        with self._lock:
+            self.pause_after = value
 
     def load(self):
         with self._lock:
@@ -138,11 +148,24 @@ class RateLimitGate:
         backoff = min(self.cap, self.base * (2 ** (step - 1)))
         return max(backoff, _seconds(retry_after))
 
-    def limited(self, retry_after=None):
-        """Account for one rate-limited result; returns the new deadline."""
+    def limited(self, retry_after=None, *, epoch=None):
+        """Account for one rate-limited result; returns the new deadline.
+
+        When several slots were in flight, their late 429s all belong to the
+        same round. Only results from the current epoch add to the streak; a
+        stale one still extends the cooldown but must not turn one limit into
+        four and trip the automatic pause.
+        """
         with self._lock:
-            self.streak += 1
-            self.until = max(self.until, self.clock() + self.delay(retry_after))
+            now = self.clock()
+            wait = self.delay(retry_after)
+            stale = epoch is not None and epoch < self.epoch
+            if not stale:
+                self.streak += 1
+                if self.streak == 1:
+                    self.started_at = now
+                wait = self.delay(retry_after)
+            self.until = max(self.until, now + wait)
             self.probe = True
             self._save()
             return self.until
@@ -159,6 +182,8 @@ class RateLimitGate:
             if state == (self.streak, self.probe):
                 return
             self.streak, self.probe = state
+            if not self.streak:
+                self.started_at = None
             self._save()
 
     def failed(self):
@@ -186,6 +211,9 @@ class RateLimitGate:
         with self._lock:
             self.streak = 0
             self.probe = True
+            self.started_at = None
+            # A stale result from before this reset must not restart the streak.
+            self.epoch += 1
             if self.until <= self.clock():
                 self.until = 0.0
             self._save()
@@ -194,7 +222,9 @@ class RateLimitGate:
         with self._lock:
             cooling = self.until > self.clock()
             return {'cooling': cooling, 'until': self.until if cooling else None,
-                    'streak': self.streak, 'probe': self.probe}
+                    'streak': self.streak, 'probe': self.probe,
+                    'started_at': self.started_at, 'pause_after': self.pause_after,
+                    'epoch': self.epoch}
 
     def _save(self):
         values = {self.DEADLINE: str(self.until), self.STREAK: str(self.streak),

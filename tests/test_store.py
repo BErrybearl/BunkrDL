@@ -238,6 +238,25 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.get_album_dest('a'))
         self.assertEqual(self.store.list_work_items(), [])
 
+    def test_schema_v1_migrates_last_action_out_of_meta(self):
+        self.store.close()
+        with closing(sqlite3.connect(self.path)) as db:
+            with db:
+                db.execute('ALTER TABLE files DROP COLUMN last_action')
+                db.execute("INSERT INTO meta VALUES ('web:a:last_action:1','link')")
+                db.execute("INSERT INTO meta VALUES ('web:a:last_action:2','download')")
+                db.execute('PRAGMA user_version=0')
+        self.store = Store(self.path)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 1)
+        self.assertEqual(self.store.get_file('a', '1').last_action, 'link')
+        self.assertEqual(self.store.get_file('a', '2').last_action, 'download')
+        self.assertIsNone(self.store.get_meta('web:a:last_action:1'))
+        self.assertIsNone(self.store.get_meta('web:a:last_action:2'))
+        # Re-opening a current database must not try to migrate twice.
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.get_file('a', '1').last_action, 'link')
+
     def test_hidden_readd_and_stable_destination(self):
         self.store.set_album_dest('a', 'old/folder')
         self.store.set_album_hidden('a', True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import fields
 from pathlib import Path
 
@@ -75,7 +76,7 @@ class Store:
                     size INTEGER, cdn_name TEXT, kind TEXT NOT NULL, uploaded TEXT,
                     status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT, local_path TEXT, link_url TEXT, link_expires REAL,
-                    updated_at REAL, PRIMARY KEY (album_id, file_id)
+                    last_action TEXT, updated_at REAL, PRIMARY KEY (album_id, file_id)
                 );
                 CREATE TABLE IF NOT EXISTS work_items (
                     work_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,13 +88,65 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_files_album_status ON files(album_id, status);
                 CREATE INDEX IF NOT EXISTS idx_files_album_kind ON files(album_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_files_local_path ON files(local_path);
+                CREATE INDEX IF NOT EXISTS idx_work_items_state_seq
+                    ON work_items(state, seq, work_id);
             """)
             self._db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in self._db.execute('PRAGMA table_info(albums)')}
             for name, definition in (('dest_dir', 'TEXT'), ('hidden', 'INTEGER DEFAULT 0')):
                 if name not in columns:
                     self._db.execute(f'ALTER TABLE albums ADD COLUMN {name} {definition}')
+            self._migrate_files()
             self._init_path_index()
+
+    def _migrate_files(self):
+        """Bring an older database to schema v1 (called inside the init transaction)."""
+        db = self._db
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(files)')}
+        if 'last_action' not in columns:
+            db.execute('ALTER TABLE files ADD COLUMN last_action TEXT')
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version < 1:
+            # v0 kept the per-file action in meta; move it onto the record so a
+            # retry reads it with the same indexed row it needs anyway.
+            prefix = 'web:'
+            marker = ':last_action:'
+            for key, value in db.execute(
+                    "SELECT key, value FROM meta WHERE key LIKE 'web:%:last_action:%'").fetchall():
+                album_id, separator, file_id = key[len(prefix):].partition(marker)
+                if not separator:
+                    continue
+                cursor = db.execute(
+                    'UPDATE files SET last_action=? WHERE album_id=? AND file_id=?',
+                    (value, album_id, file_id))
+                if cursor.rowcount:
+                    db.execute('DELETE FROM meta WHERE key=?', (key,))
+            db.execute('PRAGMA user_version=1')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_work_items_state_seq '
+                   'ON work_items(state, seq, work_id)')
+
+    @contextmanager
+    def _write(self):
+        """One write transaction that takes the reserved lock up front.
+
+        SQLite's default DEFERRED transaction starts read-only and upgrades on
+        the first write; two connections doing that at once produce SQLITE_BUSY
+        instead of waiting. BEGIN IMMEDIATE makes the lock wait happen before
+        any work is done, and the busy_timeout applies to it.
+        """
+        with self._lock:
+            started = not self._db.in_transaction
+            if started:
+                self._db.execute('BEGIN IMMEDIATE')
+            try:
+                yield self._db
+            except BaseException:
+                if started and self._db.in_transaction:
+                    self._db.rollback()
+                raise
+            else:
+                if started and self._db.in_transaction:
+                    self._db.commit()
 
     def _init_path_index(self):
         db = self._db
@@ -115,14 +168,25 @@ class Store:
 
     def recover_interrupted(self):
         """Call only while holding the database JobLock."""
-        with self._lock, self._db:
-            self._db.execute("UPDATE files SET status='pending', updated_at=? WHERE status='downloading'",
-                             (time.time(),))
+        # A crash may leave an old error beside a record that is being queued
+        # again; the retry must not keep showing it as the current failure.
+        with self._write() as db:
+            db.execute("UPDATE files SET status='pending', last_error=NULL, updated_at=? "
+                       "WHERE status='downloading'", (time.time(),))
 
     def remember_action(self, album_id, file_id, action):
         """Remember the last operation (download/link) tried on a file, so a later
-        "retry failed" repeats it whichever interface caused the failure."""
-        self.set_meta(f'web:{album_id}:last_action:{file_id}', action)
+        "retry failed" repeats it whichever interface caused the failure.
+
+        Schema v1 keeps this on the file row. The legacy meta key is still
+        written for readers that have not been upgraded to the column yet.
+        """
+        with self._write() as db:
+            db.execute('UPDATE files SET last_action=? WHERE album_id=? AND file_id=?',
+                       (action, album_id, file_id))
+            db.execute('INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE '
+                       'SET value=excluded.value',
+                       (f'web:{album_id}:last_action:{file_id}', str(action)))
 
     def get_meta(self, key):
         with self._lock:
@@ -130,20 +194,19 @@ class Store:
             return row[0] if row else None
 
     def set_meta(self, key, value):
-        with self._lock, self._db:
-            self._db.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                             (key, str(value)))
+        with self._write() as db:
+            db.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE "
+                       "SET value=excluded.value", (key, str(value)))
 
     def set_meta_many(self, mapping):
         """Write several meta keys in one transaction (one fsync, not N)."""
         rows = [(str(key), str(value)) for key, value in mapping.items()]
         if not rows:
             return
-        with self._lock, self._db:
-            self._db.executemany(
-                "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                rows,
-            )
+        with self._write() as db:
+            db.executemany(
+                "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE "
+                "SET value=excluded.value", rows)
 
     def get_album_meta(self, album_id):
         """Album row without loading its files; None when the album is gone."""
@@ -163,17 +226,17 @@ class Store:
         metadata = [f.name for f in fields(AlbumFile)]
         names = ["album_id", *metadata, "updated_at"]
         update = ", ".join(f"{name}=excluded.{name}" for name in metadata)
-        with self._lock, self._db:
-            self._db.execute(
+        with self._write() as db:
+            db.execute(
                 "INSERT INTO albums (album_id, title, url, added_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(album_id) DO UPDATE SET title=excluded.title, url=excluded.url, hidden=0",
                 (album.album_id, album.title, album.url, time.time()),
             )
             if count_diff:
-                existing = {row[0] for row in self._db.execute(
+                existing = {row[0] for row in db.execute(
                     'SELECT file_id FROM files WHERE album_id=?', (album.album_id,))}
                 added = len({file.file_id for file in album.files} - existing)
-            self._db.executemany(
+            db.executemany(
                 f"INSERT INTO files ({', '.join(names)}) VALUES "
                 f"({', '.join('?' for _ in names)}) "
                 f"ON CONFLICT(album_id, file_id) DO UPDATE SET {update}",
@@ -212,9 +275,9 @@ class Store:
             return result
 
     def set_album_hidden(self, album_id, hidden: bool) -> None:
-        with self._lock, self._db:
-            cursor = self._db.execute('UPDATE albums SET hidden=? WHERE album_id=?',
-                                      (int(bool(hidden)), album_id))
+        with self._write() as db:
+            cursor = db.execute('UPDATE albums SET hidden=? WHERE album_id=?',
+                                (int(bool(hidden)), album_id))
             if not cursor.rowcount:
                 raise KeyError(album_id)
 
@@ -224,25 +287,25 @@ class Store:
             return row['dest_dir'] if row else None
 
     def set_album_dest(self, album_id, path: str) -> None:
-        with self._lock, self._db:
-            cursor = self._db.execute('UPDATE albums SET dest_dir=? WHERE album_id=?', (path, album_id))
+        with self._write() as db:
+            cursor = db.execute('UPDATE albums SET dest_dir=? WHERE album_id=?', (path, album_id))
             if not cursor.rowcount:
                 raise KeyError(album_id)
 
     def add_work_items(self, rows) -> list[WorkItem]:
         added = []
-        with self._lock, self._db:
+        with self._write() as db:
             # AUTOINCREMENT keeps FIFO identities monotonic even after an empty queue.
             for album_id, file_id, action, lane in rows:
                 self._validate_work({'action': action, 'lane': lane})
-                cursor = self._db.execute(
+                cursor = db.execute(
                     "INSERT INTO work_items (album_id, file_id, action, seq, state, lane, created_at) "
                     "VALUES (?, ?, ?, 0, 'queued', ?, ?) ON CONFLICT(album_id, file_id) DO NOTHING",
                     (album_id, file_id, action, lane, time.time()))
                 if cursor.rowcount:
                     work_id = cursor.lastrowid
-                    self._db.execute('UPDATE work_items SET seq=? WHERE work_id=?', (work_id, work_id))
-                    row = self._db.execute('SELECT * FROM work_items WHERE work_id=?', (work_id,)).fetchone()
+                    db.execute('UPDATE work_items SET seq=? WHERE work_id=?', (work_id, work_id))
+                    row = db.execute('SELECT * FROM work_items WHERE work_id=?', (work_id,)).fetchone()
                     added.append(WorkItem(**dict(row)))
         return added
 
@@ -270,8 +333,8 @@ class Store:
         self._validate_work(changes)
         if not changes:
             return
-        with self._lock, self._db:
-            cursor = self._db.execute(
+        with self._write() as db:
+            cursor = db.execute(
                 'UPDATE work_items SET ' + ', '.join(f'{key}=?' for key in changes)
                 + ' WHERE work_id=?', [*changes.values(), work_id])
             if not cursor.rowcount:
@@ -279,20 +342,20 @@ class Store:
 
     def replace_work_action(self, work_id, action) -> None:
         self._validate_work({'action': action})
-        with self._lock, self._db:
-            cursor = self._db.execute("UPDATE work_items SET action=? WHERE work_id=? AND state='queued'",
-                                      (action, work_id))
+        with self._write() as db:
+            cursor = db.execute("UPDATE work_items SET action=? WHERE work_id=? AND state='queued'",
+                                (action, work_id))
             if not cursor.rowcount:
                 raise ValueError('工作项不存在或已开始处理')
 
     def delete_work_items(self, work_ids) -> None:
-        with self._lock, self._db:
-            self._db.executemany('DELETE FROM work_items WHERE work_id=?', ((i,) for i in work_ids))
+        with self._write() as db:
+            db.executemany('DELETE FROM work_items WHERE work_id=?', ((i,) for i in work_ids))
 
     def reset_running_work(self) -> int:
         """Call only at startup, under JobLock and without active workers."""
-        with self._lock, self._db:
-            return self._db.execute("UPDATE work_items SET state='queued' WHERE state='running'").rowcount
+        with self._write() as db:
+            return db.execute("UPDATE work_items SET state='queued' WHERE state='running'").rowcount
 
     def list_files(self, album_id, status=None, kinds=None):
         query = f"SELECT {_FILE_COLUMNS} FROM files WHERE album_id=?"
@@ -428,7 +491,7 @@ class Store:
     def update_files(self, updates):
         """Apply (album_id, file_id, fields) entries atomically, including validation."""
         allowed = {f.name for f in fields(FileRecord)} - {"album_id", "file_id"}
-        with self._lock, self._db:
+        with self._write() as db:
             for album_id, file_id, values in updates:
                 changes = dict(values)
                 if set(changes) - allowed:
@@ -438,7 +501,7 @@ class Store:
                 if 'local_path' in changes:
                     changes['local_path_key'] = _absolute_path_key(changes['local_path'])
                 changes["updated_at"] = time.time()
-                cursor = self._db.execute(
+                cursor = db.execute(
                     "UPDATE files SET " + ", ".join(f"{key}=?" for key in changes)
                     + " WHERE album_id=? AND file_id=?",
                     [*changes.values(), album_id, file_id],
@@ -499,19 +562,19 @@ class Store:
         clause, params = self._file_scope(album_id, file_ids, statuses)
         if clause is None:
             return 0
-        with self._lock, self._db:
-            ids = [row[0] for row in self._db.execute(
+        with self._write() as db:
+            ids = [row[0] for row in db.execute(
                 f'SELECT file_id FROM files WHERE {clause}', params)]
             if not ids:
                 return 0
-            self._db.execute(f'DELETE FROM files WHERE {clause}', params)
-            self._db.executemany('DELETE FROM work_items WHERE album_id=? AND file_id=?',
-                                 [(album_id, file_id) for file_id in ids])
+            db.execute(f'DELETE FROM files WHERE {clause}', params)
+            db.executemany('DELETE FROM work_items WHERE album_id=? AND file_id=?',
+                           [(album_id, file_id) for file_id in ids])
             wanted = set(ids)
             prefix = f'web:{album_id}:last_action:'
-            stale = [key for key in self._meta_keys(self._db, prefix)
+            stale = [key for key in self._meta_keys(db, prefix)
                      if key[len(prefix):] in wanted]
-            self._db.executemany('DELETE FROM meta WHERE key=?', [(key,) for key in stale])
+            db.executemany('DELETE FROM meta WHERE key=?', [(key,) for key in stale])
             return len(ids)
 
     def delete_album_records(self, album_id) -> int:
@@ -522,14 +585,14 @@ class Store:
         re-add behaves like a brand-new album and re-decides the download
         directory from the DESIGN rules. Downloaded files stay on disk.
         """
-        with self._lock, self._db:
-            ids = [row[0] for row in self._db.execute(
+        with self._write() as db:
+            ids = [row[0] for row in db.execute(
                 'SELECT file_id FROM files WHERE album_id=?', (album_id,))]
-            self._db.execute('DELETE FROM files WHERE album_id=?', (album_id,))
-            self._db.execute('DELETE FROM work_items WHERE album_id=?', (album_id,))
-            self._db.executemany('DELETE FROM meta WHERE key=?', [
-                (key,) for key in self._meta_keys(self._db, f'web:{album_id}:')])
-            self._db.execute('DELETE FROM albums WHERE album_id=?', (album_id,))
+            db.execute('DELETE FROM files WHERE album_id=?', (album_id,))
+            db.execute('DELETE FROM work_items WHERE album_id=?', (album_id,))
+            db.executemany('DELETE FROM meta WHERE key=?', [
+                (key,) for key in self._meta_keys(db, f'web:{album_id}:')])
+            db.execute('DELETE FROM albums WHERE album_id=?', (album_id,))
             return len(ids)
 
     def close(self):
