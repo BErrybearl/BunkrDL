@@ -536,8 +536,22 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request('/api/albums/abc/check', {'folder': ''})[0], 400)
 
     def test_folder_apis(self):
+        active = []
+        original_mutate = self.q.mutate
+
+        def tracked_mutate(fn, file_keys=()):
+            active.append(True)
+            try:
+                return original_mutate(fn, file_keys)
+            finally:
+                active.pop()
+
+        self.q.mutate = tracked_mutate
+        seen = []
+        self.flows.open_folder.side_effect = lambda path: seen.append((path, bool(active)))
         self.assertEqual(self.request('/api/albums/abc/open-folder', {})[0], 200)
-        self.flows.open_folder.assert_called_with('downloads/相册 [abc]')
+        self.assertEqual(seen, [('downloads/相册 [abc]', False)])
+        self.flows.album_dest.assert_called_with(self.config, self.store.albums['abc'], store=self.store)
         self.assertEqual(self.q.calls[-1], ('mutate', ()))
         self.assertEqual(self.request('/api/pick-folder', {})[1], {'path': None})
         self.flows.pick_folder.return_value = 'external'
@@ -815,6 +829,55 @@ class WebTests(unittest.TestCase):
                      {'select_matching': {'filter': 'all'}, 'file_ids': ['1']}):
             with self.subTest(body=body):
                 self.assertEqual(self.request('/api/albums/abc/skip', body)[0], 400)
+
+    def test_target_resolution_shared_across_routes(self):
+        both = {'file_ids': ['1'], 'select_matching': {'filter': 'all'}}
+        for path, body in (
+                ('/api/albums/abc/enqueue', {'action': 'download', **both}),
+                ('/api/albums/abc/cancel-queue', both),
+                ('/api/albums/abc/files/delete', both),
+                ('/api/albums/abc/handback', both),
+                ('/api/albums/abc/skip', both)):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, body)[0], 400)
+        empty = {'select_matching': {'filter': 'all', 'q': '不存在'}}
+        self.assertEqual(self.request('/api/albums/abc/enqueue',
+                                      {'action': 'download', **empty})[0], 400)
+        self.assertEqual(self.request('/api/albums/abc/skip', empty)[0], 400)
+        status, data = self.request('/api/albums/abc/files/delete', empty)
+        self.assertEqual((status, data['deleted']), (200, 0))
+        self.assertIn('未删除', data['message'])
+        self.q.purge_files.assert_not_called()
+        status, data = self.request('/api/albums/abc/cancel-queue', empty)
+        self.assertEqual((status, data['cancelled']), (200, 0))
+        self.assertIn('没有排队中', data['message'])
+        self.q.cancel_queued.assert_not_called()
+
+    def test_add_and_refresh_challenge_or_rate_limit_use_shared_gate(self):
+        self.client.get_album.side_effect = ChallengeRequired('challenge required')
+        status, data = self.request('/api/albums', {'url': 'https://bunkr.cr/a/new'})
+        self.assertEqual(status, 502)
+        self.assertIn('人机验证', data['error'])
+        self.assertEqual((self.q.data['paused'], self.q.data['pause_kind']),
+                         (True, 'challenge'))
+        self.client.session.close.assert_called_once()
+        self.client.session.close.reset_mock()
+        self.client.get_album.side_effect = RateLimited('HTTP 429', retry_after=12)
+        self.q.data.update(paused=False, pause_kind=None)
+        self.q.calls.clear()
+        status, data = self.request('/api/albums/abc/refresh', {})
+        self.assertEqual(status, 429)
+        self.assertIn('建议等待 120 秒', data['error'])
+        self.assertEqual(data['retry_after'], 120)
+        self.assertEqual(self.q.calls[-1], ('rate_limit', 12))
+        self.client.session.close.assert_called_once()
+        self.client.get_album.side_effect = ChallengeRequired('challenge required')
+        self.q.cooldown = 0
+        status, data = self.request('/api/albums/abc/refresh', {})
+        self.assertEqual(status, 502)
+        self.assertIn('人机验证', data['error'])
+        self.assertEqual((self.q.data['paused'], self.q.data['pause_kind']),
+                         (True, 'challenge'))
 
     def test_batch_add_reports_each_link_and_keeps_going(self):
         self.client.get_album.side_effect = [Album('new', '新相册', 'https://bunkr.cr/a/new'),
@@ -1191,6 +1254,50 @@ class PagedAlbumApiTests(unittest.TestCase):
             unique.assert_called_once()
             self.assertEqual([f['file_id'] for f in data['files'] if f['download_url']], ['f11'])
             self.assertEqual(self.export.download_url.call_count, 1)
+
+    def test_export_names_cache_reused_and_invalidated(self):
+        self.store.update_file('abc', 'f00', status='exported',
+                               link_url='https://cdn.example/f00',
+                               link_expires=time.time() + 3600)
+        names = {record.file_id: record.name for record in self.store.list_files('abc')}
+        with patch('bunkrdl.web.unique_names', return_value=names) as unique:
+            self.album('?page=1&page_size=5')
+            self.album('?page=3&page_size=5')
+            self.album('?page=1&page_size=5')
+            unique.assert_called_once()
+        # 外部连接提交的改名通过 PRAGMA data_version 触发失效。
+        other = Store(self.config.state_db)
+        try:
+            other.update_file('abc', 'f11', name='外来改名.mp4')
+        finally:
+            other.close()
+        with patch('bunkrdl.web.unique_names', return_value=names) as unique:
+            self.album('?page=3&page_size=5')
+            unique.assert_called_once()
+        # 同进程刷新相册后显式失效，不依赖 data_version 变化。
+        files = [AlbumFile(record.file_id, record.name, record.slug, record.page_url,
+                           size=record.size, kind=record.kind)
+                 for record in self.store.list_files('abc')]
+        files.append(AlbumFile('f12', '新增.jpg', 's12', '/f/s12', size=1200, kind='image'))
+        self.client.get_album.return_value = Album(
+            'abc', '分页相册', 'https://bunkr.cr/a/abc', files)
+        self.store.work = []
+        self.assertEqual(self.request('/api/albums/abc/refresh', {})[0], 200)
+        with patch('bunkrdl.web.unique_names', return_value=names) as unique:
+            self.album('?page=3&page_size=5')
+            unique.assert_called_once()
+
+    def test_export_names_reuse_coordinator_cache_when_version_matches(self):
+        with self.store._lock:
+            version = self.store._db.execute('PRAGMA data_version').fetchone()[0]
+        names = {record.file_id: record.name for record in self.store.list_files('abc')}
+        self.q._names_data_version = version
+        self.q._names_by_album = {'abc': names}
+        with patch('bunkrdl.web.unique_names') as unique:
+            data = self.album('?page=3&page_size=5')
+            unique.assert_not_called()
+        self.assertEqual([f['file_id'] for f in data['files'] if f['download_url']], ['f11'])
+        self.assertIs(self.export.download_url.call_args.args[2], names)
 
     def test_select_matching_skip_covers_every_page_and_skips_busy_files(self):
         self.store.add_work_items([('abc', 'f00', 'download', 'image'),
