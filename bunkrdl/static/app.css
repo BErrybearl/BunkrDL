@@ -168,6 +168,9 @@ textarea { resize: vertical; }
 .stat { display: flex; align-items: baseline; gap: 5px; color: var(--muted); font-size: 12px; }
 .stat b { color: var(--ink); font-size: 15px; font-variant-numeric: tabular-nums; }
 .stat-speed b { font-size: 13px; }
+.stat-button { border: 0; background: none; padding: 0; }
+.stat-button:hover b { color: var(--accent); }
+.stat-button:hover span:last-child { text-decoration: underline; }
 
 .topbar-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 
@@ -241,6 +244,19 @@ textarea { resize: vertical; }
 }
 .banner-manual { background: #eef2f7; color: var(--ink-2); }
 .banner-auto, .banner-failure { background: var(--danger-soft); color: #991b1b; }
+.banner .btn-ghost { color: inherit; }
+.host-health {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 20px;
+  font-size: 12px;
+  background: #fffbeb;
+  color: #92400e;
+  border-bottom: 1px solid #fde68a;
+}
+.host-health #host-health-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .stopped-bar {
   flex: none;
   padding: 10px 20px;
@@ -250,6 +266,9 @@ textarea { resize: vertical; }
 }
 .notice {
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin: 0;
   padding: 7px 20px;
   font-size: 13px;
@@ -257,6 +276,18 @@ textarea { resize: vertical; }
   color: #1e40af;
   border-bottom: 1px solid #dbeafe;
 }
+#notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.notice-close {
+  flex: none;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 17px;
+  line-height: 1;
+  padding: 1px 5px;
+  border-radius: 6px;
+}
+.notice-close:hover { background: rgb(15 23 42 / 8%); }
 .notice-error { background: var(--danger-soft); color: #991b1b; border-bottom-color: #fecaca; }
 .notice-warn { background: var(--warn-soft); color: #92400e; border-bottom-color: #fed7aa; }
 
@@ -482,6 +513,9 @@ textarea { resize: vertical; }
   font-size: 12px;
 }
 .error-chip:hover { background: #fee2e2; border-color: #fca5a5; }
+.error-chip-active { background: var(--danger); border-color: var(--danger); color: #fff; }
+.error-chip-active:hover { background: #991b1b; border-color: #991b1b; }
+.error-chip-active .error-chip-reason, .error-chip-active .error-chip-count { color: #fff; }
 .error-chip-reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34em; }
 .error-chip-count { color: var(--danger); font-variant-numeric: tabular-nums; }
 
@@ -657,6 +691,26 @@ textarea { resize: vertical; }
   padding: 12px 16px;
   border-top: 1px solid var(--line);
 }
+#settings-status.error, #queue-status.error { color: var(--danger); }
+
+/* ---------- 全局队列抽屉 ---------- */
+.queue-list { display: flex; flex-direction: column; gap: 6px; }
+.queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.queue-name { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.queue-row .link-btn { margin-left: auto; }
+
+/* 停服后主区域不再接受点击，避免反复请求已关闭的本地服务。 */
+.service-stopped main { opacity: .65; pointer-events: none; }
+
 .noscript { padding: 20px; }
 
 /* ---------- 窄屏 ---------- */

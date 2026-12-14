@@ -17,7 +17,7 @@
     </div>
     <div class="stats" role="status" aria-live="polite">
       <span class="stat"><b id="active-count">0</b><span>下载中</span></span>
-      <span class="stat"><b id="queued-count">0</b><span>等待</span></span>
+      <button id="queued-open" class="stat stat-button" type="button" aria-haspopup="dialog" aria-controls="queue-drawer"><b id="queued-count">0</b><span>等待</span></button>
       <span class="stat"><b id="failed-count">0</b><span>失败</span></span>
       <span class="stat stat-speed"><b id="speed">0 B/秒</b><span>总速度</span></span>
     </div>
@@ -58,12 +58,20 @@
   </div>
 </header>
 
+<div id="host-health" class="host-health" role="status" aria-live="polite" hidden>
+  <span id="host-health-text"></span>
+  <button id="host-health-retry" class="btn btn-small" type="button">立即重连</button>
+</div>
 <div id="stopped-bar" class="stopped-bar" role="status" aria-live="assertive" hidden>本地服务已停止，可关闭此标签页。</div>
 <div id="banner" class="banner" role="alert" hidden>
   <span id="banner-text"></span>
   <button id="show-failed" class="btn btn-small" type="button" hidden>查看失败的</button>
+  <button id="banner-dismiss" class="btn btn-small btn-ghost" type="button">忽略</button>
 </div>
-<p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden>
+  <span id="notice-text"></span>
+  <button id="notice-close" class="notice-close" type="button" aria-label="关闭提示">×</button>
+</div>
 
 <main class="layout">
   <aside class="sidebar" aria-label="相册列表">
@@ -304,6 +312,23 @@
     <div class="drawer-foot">
       <button id="settings-save" class="btn btn-primary" type="button">保存设置</button>
       <button id="settings-cancel" class="btn btn-ghost" type="button">取消</button>
+    </div>
+  </div>
+</aside>
+
+<aside id="queue-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="queue-title" aria-hidden="true" hidden>
+  <div class="drawer-panel">
+    <div class="drawer-head">
+      <h2 id="queue-title">下载队列</h2>
+      <button id="queue-close" class="btn btn-ghost btn-small" type="button" aria-label="关闭队列">关闭</button>
+    </div>
+    <div class="drawer-body">
+      <p id="queue-status" class="muted small" role="status" aria-live="polite"></p>
+      <div id="queue-list" class="queue-list"></div>
+      <p class="muted small">所有相册共用一个队列；取消排队只影响尚未开始的文件。</p>
+    </div>
+    <div class="drawer-foot">
+      <button id="queue-refresh" class="btn" type="button">刷新队列</button>
     </div>
   </div>
 </aside>

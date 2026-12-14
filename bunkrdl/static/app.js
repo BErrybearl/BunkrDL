@@ -37,6 +37,7 @@
   const POLL_BUSY = 1000;
   const POLL_IDLE = 3000;
   const SEARCH_DELAY = 200;
+  const NOTICE_TTL = 5000;
   const PAUSE_TEXT = {
     user: '手动暂停',
     restart: '重启后等待继续',
@@ -76,12 +77,22 @@
     cooldownUntil: { image: 0, video: 0 },
     cooldownStart: { image: 0, video: 0 },
     albumKey: '',
-    chipKey: ''
+    chipKey: '',
+    noticeKind: '',
+    noticeSource: '',
+    refreshQueued: false,
+    reasonFilter: '',
+    bannerDismissedFailures: 0,
+    activeKey: '',
+    gateUntil: 0,
+    gateStart: 0
   };
 
   const rowCache = new Map();
   const albumCache = new Map();
+  const activeCards = new Map();
   let searchTimer = 0;
+  let noticeTimer = 0;
   let emptyRowNode = null;
   // 上一轮的活跃行与已同步的选择版本：避免每秒对全表行强制重排。
   let activeRowIds = new Set();
@@ -150,15 +161,43 @@
     return message;
   }
 
-  function notify(text, kind) {
+  function notify(text, kind, opts) {
     const box = $('notice');
     if (!box) return;
-    box.textContent = text || '';
-    box.hidden = !text;
+    const value = text || '';
+    const textNode = $('notice-text');
+    if (textNode) textNode.textContent = value;
+    else box.textContent = value;
+    box.hidden = !value;
     box.className = 'notice' + (kind ? ' notice-' + kind : '');
+    state.noticeKind = value ? (kind || 'info') : '';
+    state.noticeSource = value && opts && opts.source ? opts.source : '';
+    clearTimeout(noticeTimer);
+    noticeTimer = 0;
+    // 普通信息 5 秒后自动消失；错误与警告保留到用户关闭或对应状态恢复。
+    if (value && (!kind || kind === 'info')) {
+      noticeTimer = setTimeout(clearNotice, NOTICE_TTL);
+      if (noticeTimer && typeof noticeTimer.unref === 'function') noticeTimer.unref();
+    }
+  }
+
+  function clearNotice() {
+    clearTimeout(noticeTimer);
+    noticeTimer = 0;
+    const box = $('notice');
+    if (!box) return;
+    const textNode = $('notice-text');
+    if (textNode) textNode.textContent = '';
+    else box.textContent = '';
+    box.hidden = true;
+    box.className = 'notice';
+    state.noticeKind = '';
+    state.noticeSource = '';
   }
 
   async function guard(fn) {
+    // 服务已确认停止后，页面上的旧按钮不再发请求，避免反复弹出同样的错误。
+    if (state.stopping) return undefined;
     try {
       return await fn();
     } catch (error) {
@@ -212,15 +251,17 @@
     return 'albums/' + encodeURIComponent(id) + (op ? '/' + op : '');
   }
 
-  function detailQuery(page, pageSize, filter, q, sort, dir) {
-    return [
+  function detailQuery(page, pageSize, filter, q, sort, dir, reason) {
+    const parts = [
       'page=' + page,
       'page_size=' + pageSize,
       'filter=' + encodeURIComponent(filter || 'all'),
       'q=' + encodeURIComponent(q || ''),
       'sort=' + encodeURIComponent(sort || ''),
       'dir=' + (dir < 0 ? -1 : 1)
-    ].join('&');
+    ];
+    if (reason) parts.push('reason=' + encodeURIComponent(reason));
+    return parts.join('&');
   }
 
   function markDirty() {
@@ -236,20 +277,34 @@
   }
 
   async function refresh() {
-    if (state.polling || state.stopping) return;
-    state.polling = true;
-    try {
-      const data = await api('state?since=' + state.since);
-      if (data.snapshot) state.snapshot = data.snapshot;
-      if (typeof data.next === 'number') state.since = data.next;
-      state.albums = data.albums || [];
-      applyEvents(data.events || []);
-      renderTop();
-      renderAlbums();
-      await maybeReloadDetail();
-    } finally {
-      state.polling = false;
+    if (state.stopping) return;
+    // 正在轮询时不能丢帧：记下请求，本轮结束后立刻再拉一次。
+    if (state.polling) {
+      state.refreshQueued = true;
+      return;
     }
+    do {
+      state.refreshQueued = false;
+      state.polling = true;
+      try {
+        await refreshOnce();
+      } finally {
+        state.polling = false;
+      }
+    } while (state.refreshQueued && !state.stopping);
+  }
+
+  async function refreshOnce() {
+    const data = await api('state?since=' + state.since);
+    if (data.snapshot) state.snapshot = data.snapshot;
+    if (typeof data.next === 'number') state.since = data.next;
+    state.albums = data.albums || [];
+    applyEvents(data.events || []);
+    // 服务已恢复：轮询错误提示不再留在页面上。
+    if (state.noticeSource === 'poll') clearNotice();
+    renderTop();
+    renderAlbums();
+    await maybeReloadDetail();
   }
 
   function schedulePoll() {
@@ -262,7 +317,7 @@
     try {
       await refresh();
     } catch (error) {
-      notify(errorText(error), 'error');
+      notify(errorText(error), 'error', { source: 'poll' });
     }
     schedulePoll();
   }
@@ -367,8 +422,55 @@
     renderQuickConcurrency(snap);
     renderPause(snap, active);
     renderBanner(snap, active);
+    renderHostHealth(snap);
   }
 
+  function buildActiveCard() {
+    const card = el('div', undefined, 'active-card');
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    const head = el('div', undefined, 'card-head');
+    const name = el('strong', undefined, 'card-name');
+    const laneTag = el('span', undefined, 'lane-tag');
+    head.append(name, laneTag);
+    const bar = document.createElement('progress');
+    bar.max = 100;
+    const meta = el('span', undefined, 'card-meta');
+    card.append(head, bar, meta);
+    const entry = { card, name, laneTag, bar, meta, item: null };
+    const open = () => {
+      if (entry.item) guard(() => openAlbum(entry.item.album_id));
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        open();
+      }
+    });
+    return entry;
+  }
+
+  function updateActiveCard(entry, item) {
+    entry.item = item;
+    const label = item.name || item.file_id;
+    entry.name.textContent = label;
+    entry.name.title = item.name || '';
+    entry.laneTag.textContent = item.lane === 'video' ? '视频' : '图片';
+    entry.card.setAttribute('aria-label', '打开 ' + label + ' 所在相册');
+    if (item.total) {
+      const pct = formatPct(item.bytes, item.total);
+      entry.bar.hidden = false;
+      entry.bar.value = pct;
+      entry.meta.textContent = pct + '% · ' + formatBytes(item.speed || 0) + '/秒';
+    } else {
+      const stage = item.action === 'link' ? '正在获取下载链接' : '正在连接…';
+      entry.bar.hidden = true;
+      entry.meta.textContent = stage + ' · ' + formatBytes(item.speed || 0) + '/秒';
+    }
+  }
+
+  // 按 work_id 复用卡片节点：每秒轮询只改文字与进度，不再销毁键盘焦点。
   function renderActiveCards(active) {
     const panel = $('active-panel');
     panel.hidden = active.length === 0;
@@ -376,44 +478,74 @@
     const box = $('active-list');
     if (!active.length) {
       box.replaceChildren();
+      activeCards.clear();
+      state.activeKey = '';
       return;
     }
-    const cards = [];
-    for (const item of active.slice(0, 4)) {
-      const card = el('div', undefined, 'active-card');
-      card.tabIndex = 0;
-      card.setAttribute('role', 'button');
-      card.setAttribute('aria-label', '打开 ' + (item.name || item.file_id) + ' 所在相册');
-      const head = el('div', undefined, 'card-head');
-      const name = el('strong', item.name || item.file_id, 'card-name');
-      name.title = item.name || '';
-      head.append(name, el('span', item.lane === 'video' ? '视频' : '图片', 'lane-tag'));
-      card.append(head);
-      if (item.total) {
-        const bar = el('progress');
-        bar.max = 100;
-        bar.value = formatPct(item.bytes, item.total);
-        card.append(bar, el('span', formatPct(item.bytes, item.total) + '% · ' + formatBytes(item.speed || 0) + '/秒', 'card-meta'));
-      } else {
-        const stage = item.action === 'link' ? '正在获取下载链接' : '正在连接…';
-        card.append(el('span', stage + ' · ' + formatBytes(item.speed || 0) + '/秒', 'card-meta'));
-      }
-      const open = () => guard(() => openAlbum(item.album_id));
-      card.addEventListener('click', open);
-      card.addEventListener('keydown', event => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          open();
-        }
-      });
-      cards.push(card);
+    const shown = active.slice(0, 4);
+    const ids = shown.map(item => String(item.work_id === undefined ? item.file_id : item.work_id));
+    const extra = active.length > 4 ? active.length - 4 : 0;
+    const alive = new Set(ids);
+    for (const id of [...activeCards.keys()]) {
+      if (!alive.has(id)) activeCards.delete(id);
     }
-    if (active.length > 4) cards.push(el('span', '+' + (active.length - 4) + ' 个', 'card-more'));
-    box.replaceChildren(...cards);
+    const nodes = [];
+    shown.forEach((item, index) => {
+      let entry = activeCards.get(ids[index]);
+      if (!entry) {
+        entry = buildActiveCard();
+        activeCards.set(ids[index], entry);
+      }
+      updateActiveCard(entry, item);
+      nodes.push(entry.card);
+    });
+    if (extra) nodes.push(el('span', '+' + extra + ' 个', 'card-more'));
+    const key = ids.join('\u0001') + '|' + extra;
+    if (key !== state.activeKey || box.children.length !== nodes.length) {
+      state.activeKey = key;
+      box.replaceChildren(...nodes);
+    }
   }
 
   function renderCooldown(snap) {
     const now = Date.now() / 1000;
+    const laneNote = ['image', 'video'].map(lane => {
+      const laneData = (snap.lanes && snap.lanes[lane]) || { setting: 0, effective: 0 };
+      return (lane === 'image' ? '图片' : '视频') + ' 设置 ' + laneData.setting + ' · 当前限为 ' + laneData.effective;
+    }).join(' · ');
+    const bar = $('cooldown-bar');
+    const gate = snap.gate && typeof snap.gate === 'object' ? snap.gate : null;
+    const gateUntil = gate ? Number(gate.until) || 0 : 0;
+    const gateCooling = !!(gate && gate.cooling && gateUntil > now);
+    if (gate && (gateCooling || gate.probe)) {
+      // 服务端 gate 优先：冷却进度用 started_at → until 计算，不再靠前端猜起点。
+      const streak = Number(gate.streak) || 0;
+      const streakMax = Number(gate.pause_after || snap.ratelimit_pause_after || 0);
+      const streakText = streak
+        ? '已连续限速 ' + streak + (streakMax > 0 ? '/' + streakMax : '') + ' 次'
+        : '';
+      if (gateCooling) {
+        if (gateUntil !== state.gateUntil) {
+          state.gateUntil = gateUntil;
+          state.gateStart = Number(gate.started_at) || now;
+        }
+        const left = Math.max(0, Math.ceil(gateUntil - now));
+        const span = Math.max(1, gateUntil - (state.gateStart || now));
+        $('cooldown-text').textContent = '限速冷却至 ' + formatClock(gateUntil) + '（剩 ' + left + ' 秒）';
+        bar.hidden = false;
+        bar.max = 100;
+        bar.value = Math.min(100, Math.max(0, Math.round(100 * (1 - left / span))));
+      } else {
+        state.gateUntil = 0;
+        state.gateStart = 0;
+        $('cooldown-text').textContent = '试探中（单文件测试恢复）';
+        bar.hidden = true;
+      }
+      $('cooldown-note').textContent = [streakText, laneNote].filter(Boolean).join(' · ');
+      return;
+    }
+    state.gateUntil = 0;
+    state.gateStart = 0;
     const cooling = [];
     for (const lane of ['image', 'video']) {
       const laneData = (snap.lanes && snap.lanes[lane]) || { setting: 0, effective: 0, cooldown_until: 0 };
@@ -430,14 +562,10 @@
         state.cooldownStart[lane] = 0;
       }
     }
-    const laneNote = ['image', 'video'].map(lane => {
-      const laneData = (snap.lanes && snap.lanes[lane]) || { setting: 0, effective: 0 };
-      return (lane === 'image' ? '图片' : '视频') + ' 设置 ' + laneData.setting + ' · 当前限为 ' + laneData.effective;
-    }).join(' · ');
     if (!cooling.length) {
       $('cooldown-text').textContent = '正常';
       $('cooldown-note').textContent = laneNote;
-      $('cooldown-bar').hidden = true;
+      bar.hidden = true;
       return;
     }
     const end = Math.max(...cooling.map(item => item.until));
@@ -446,7 +574,6 @@
     const lanes = cooling.map(item => (item.lane === 'image' ? '图片' : '视频')).join('、');
     $('cooldown-text').textContent = '冷却至 ' + formatClock(end) + '（剩 ' + left + ' 秒）';
     $('cooldown-note').textContent = lanes + '限速 · ' + laneNote;
-    const bar = $('cooldown-bar');
     bar.hidden = false;
     bar.max = 100;
     bar.value = Math.min(100, Math.max(0, Math.round(100 * (1 - left / span))));
@@ -496,9 +623,18 @@
     const persistent = !!snap.paused;
     const transient = !!(state.latestFailure && Date.now() < state.failureUntil);
     const failures = totalFailed();
+    if (!failures) state.bannerDismissedFailures = 0;
+    const failuresDismissed = failures > 0 && state.bannerDismissedFailures === failures;
+    const showFailures = failures > 0 && !failuresDismissed;
     const banner = $('banner');
-    banner.hidden = !persistent && !transient && !failures;
+    banner.hidden = !persistent && !transient && !showFailures;
     $('show-failed').hidden = !failures;
+    // 只有可被忽略的横幅才显示“忽略”：失败提示、临时失败、队列为空的自动暂停。
+    const canDismiss = !banner.hidden && (
+      (!persistent && (showFailures || transient))
+      || (persistent && isAutoPause(snap) && !active.length)
+    );
+    $('banner-dismiss').hidden = !canDismiss;
     banner.className = 'banner' + (persistent ? (isAutoPause(snap) ? ' banner-auto' : ' banner-manual') : ' banner-failure');
     let text = '';
     if (persistent) {
@@ -508,10 +644,84 @@
     } else if (transient) {
       const action = state.latestFailure.action === 'link' ? '生成下载链接失败，继续处理下一个' : '下载失败，继续处理下一个';
       text = action + '：' + (state.latestFailure.message || '请稍后重试');
-    } else if (failures) {
+    } else if (showFailures) {
       text = '有 ' + failures + ' 个文件失败';
     }
     $('banner-text').textContent = text;
+  }
+
+  // 忽略横幅：自动暂停提示交给后端消掉；失败数量未变时只在本地隐藏。
+  async function dismissBanner() {
+    const snap = state.snapshot;
+    if (snap && snap.paused && isAutoPause(snap) && !(snap.active || []).length) {
+      const data = await api('queue/dismiss-pause', {});
+      notify((data && data.message) || '已忽略自动暂停提示');
+      markDirty();
+      await refresh();
+      return;
+    }
+    state.bannerDismissedFailures = totalFailed();
+    state.latestFailure = null;
+    state.failureUntil = 0;
+    renderTop();
+  }
+
+  // 兼容两种后端形态：数组，或 {host: 剩余秒数} 的映射。
+  function hostHealthRows(snap) {
+    const raw = snap && snap.host_health;
+    if (!raw) return [];
+    let items = [];
+    if (Array.isArray(raw)) items = raw;
+    else if (Array.isArray(raw.hosts)) items = raw.hosts;
+    else if (Array.isArray(raw.dead)) items = raw.dead;
+    else if (typeof raw === 'object') {
+      items = Object.keys(raw).map(host => ({ host, value: raw[host] }));
+    }
+    const now = Date.now() / 1000;
+    const rows = [];
+    for (const item of items) {
+      if (!item) continue;
+      if (typeof item === 'string') {
+        rows.push({ host: item, left: 0 });
+        continue;
+      }
+      const host = item.host || item.name || '';
+      if (!host || item.dead === false || item.healthy) continue;
+      const source = item.value === undefined ? item : (item.value && typeof item.value === 'object' ? item.value : item);
+      let left = Number(source.remaining === undefined ? undefined : source.remaining);
+      if (!Number.isFinite(left)) left = Number(source.remaining_seconds);
+      if (!Number.isFinite(left)) left = Number(source.seconds_left);
+      if (!Number.isFinite(left)) left = Number(source.seconds);
+      if (!Number.isFinite(left)) left = Number(source);
+      if (!Number.isFinite(left) && typeof item.value === 'number') left = item.value;
+      if (!Number.isFinite(left)) {
+        const until = Number(source.until || source.dead_until || 0);
+        left = until > 0 ? until - now : 0;
+      }
+      left = Math.max(0, Math.ceil(left || 0));
+      rows.push({ host, left });
+    }
+    return rows;
+  }
+
+  function renderHostHealth(snap) {
+    const box = $('host-health');
+    if (!box) return;
+    const rows = hostHealthRows(snap);
+    box.hidden = rows.length === 0;
+    if (!rows.length) {
+      $('host-health-text').textContent = '';
+      return;
+    }
+    const parts = rows.slice(0, 5).map(row => row.host + (row.left > 0 ? '（剩 ' + row.left + ' 秒）' : ''));
+    $('host-health-text').textContent = 'CDN 节点无响应：' + parts.join('、') + '；已暂时跳过这些节点';
+  }
+
+  async function clearHostHealth() {
+    const data = await api('hosts/clear', {});
+    notify((data && data.message) || '已清除无响应节点，将立即重连');
+    markDirty();
+    await refresh();
   }
 
   // ---------------- 左栏相册 ----------------
@@ -613,6 +823,7 @@
     state.q = '';
     state.sort = '';
     state.dir = 1;
+    state.reasonFilter = '';
     state.filterTotals = {};
     state.chipKey = '';
     state.pendingReload = false;
@@ -620,6 +831,16 @@
     state.folderTouched = false;
     rowCache.clear();
     clearSelection();
+    // 切相册时清掉上一本的检查结果与内联红字残留。
+    const checkResult = $('check-result');
+    if (checkResult) checkResult.textContent = '';
+    const checkBox = $('check-box');
+    if (checkBox) checkBox.hidden = true;
+    const fallback = $('copy-fallback');
+    if (fallback) {
+      fallback.hidden = true;
+      fallback.value = '';
+    }
     const search = $('search');
     if (search) search.value = '';
     setPane('loading');
@@ -633,10 +854,20 @@
     state.albumId = null;
     state.album = null;
     state.pendingReload = false;
+    state.reasonFilter = '';
     rowCache.clear();
     clearSelection();
     const body = $('files');
     if (body) body.replaceChildren();
+    const checkResult = $('check-result');
+    if (checkResult) checkResult.textContent = '';
+    const checkBox = $('check-box');
+    if (checkBox) checkBox.hidden = true;
+    const fallback = $('copy-fallback');
+    if (fallback) {
+      fallback.hidden = true;
+      fallback.value = '';
+    }
     if (String(location.hash || '').indexOf('#a=') === 0) {
       history.replaceState(null, '', location.pathname);
     }
@@ -650,7 +881,7 @@
     if (!state.albumId) return;
     const id = state.albumId;
     const token = ++state.detailToken;
-    const query = detailQuery(state.page, state.pageSize, state.filter, state.q, state.sort, state.dir);
+    const query = detailQuery(state.page, state.pageSize, state.filter, state.q, state.sort, state.dir, state.reasonFilter);
     let data;
     try {
       data = await api(albumPath(id) + '?' + query);
@@ -735,7 +966,8 @@
     const list = $('error-summary-list');
     const album = state.album;
     const rows = (album && album.error_summary) || [];
-    const visible = rows.length > 0 && ['all', 'failed', 'unfinished'].includes(state.filter);
+    const allowed = ['all', 'failed', 'unfinished'].includes(state.filter);
+    const visible = allowed && (rows.length > 0 || !!state.reasonFilter);
     if (!visible) {
       box.hidden = true;
       if (list) list.replaceChildren();
@@ -744,15 +976,36 @@
     box.hidden = false;
     if (!list) return;
     const nodes = rows.slice(0, 5).map(row => {
-      const chip = el('button', undefined, 'error-chip');
+      const active = state.reasonFilter === row.reason;
+      const chip = el('button', undefined, 'error-chip' + (active ? ' error-chip-active' : ''));
       chip.type = 'button';
-      chip.title = '点一下切到“失败”筛选，便于逐条重试';
+      chip.title = active ? '再次点击取消原因筛选' : '只看这个原因并切到“失败”筛选';
+      chip.setAttribute('aria-pressed', active ? 'true' : 'false');
       chip.append(el('span', row.reason, 'error-chip-reason'),
                   el('span', '× ' + (row.count || 0), 'error-chip-count'));
-      chip.addEventListener('click', () => guard(() => setFilter('failed')));
+      chip.addEventListener('click', () => guard(() => setReasonFilter(row.reason)));
       return chip;
     });
+    // 筛选后后端可能不再返回该原因行，补一个明确的取消入口。
+    if (state.reasonFilter && !rows.some(row => row.reason === state.reasonFilter)) {
+      const clear = el('button', '清除原因筛选', 'error-chip error-chip-active');
+      clear.type = 'button';
+      clear.title = '取消原因筛选，显示全部失败文件';
+      clear.addEventListener('click', () => guard(() => setReasonFilter(state.reasonFilter)));
+      nodes.push(clear);
+    }
     list.replaceChildren(...nodes);
+  }
+
+  async function setReasonFilter(reason) {
+    if (!reason) return;
+    state.reasonFilter = state.reasonFilter === reason ? '' : reason;
+    state.filter = 'failed';
+    state.page = 1;
+    state.chipKey = '';
+    clearSelection();
+    renderErrorSummary();
+    await loadAlbum('reason');
   }
 
   function renderFilterChips() {
@@ -785,11 +1038,26 @@
     return parts.join(' ');
   }
 
+  // 排队中的文字要区分暂停、限速冷却与普通等待，避免看起来像“卡住不动”。
+  function laneCooling(lane) {
+    const snap = state.snapshot;
+    if (!snap) return false;
+    const until = snap.gate && Number(snap.gate.until) || 0;
+    if (snap.gate && snap.gate.cooling && until > Date.now() / 1000) return true;
+    const laneData = snap.lanes && snap.lanes[lane];
+    return !!(laneData && Number(laneData.cooldown_until) > Date.now() / 1000);
+  }
+
   function statusText(file) {
     if (file.active) {
       return file.progress && file.progress.action === 'link' ? '正在获取下载链接' : '下载中';
     }
-    if (file.queued) return '等待处理';
+    if (file.queued) {
+      const snap = state.snapshot;
+      if (snap && snap.paused) return '已暂停（排队中）';
+      if (laneCooling(file.lane)) return '限速冷却中';
+      return '等待处理';
+    }
     if (file.status === 'failed') {
       return (file.last_error || '').includes('无法确认') ? '内容待确认' : '失败';
     }
@@ -879,19 +1147,23 @@
       entry.row.className = rowClass(file);
       const active = !!file.active;
       const failed = file.status === 'failed';
+      // 排队中或正在处理的文件只显示当前动作，不再顶着旧错误红字。
+      const showError = failed && !active && !file.queued;
       entry.badge.hidden = !(active || file.queued);
       entry.badge.textContent = active ? '处理中' : file.queued ? '排队中' : '';
       entry.badge.className = 'badge' + (active ? ' badge-run' : '');
       entry.label.textContent = statusText(file);
-      entry.label.className = failed ? 'state-label error' : 'state-label';
-      entry.detail.hidden = !(failed && file.last_error);
-      entry.detail.textContent = firstLine(file.last_error);
-      entry.detail.title = file.last_error || '';
-      entry.errorBox.hidden = !(failed && file.last_error);
-      entry.errorText.textContent = file.last_error || '';
-      entry.retry.hidden = !(failed && file.last_error);
+      entry.label.className = showError ? 'state-label error' : 'state-label';
+      entry.detail.hidden = !showError;
+      entry.detail.textContent = showError ? firstLine(file.last_error) : '';
+      entry.detail.title = showError ? (file.last_error || '') : '';
+      entry.errorBox.hidden = !showError;
+      entry.errorText.textContent = showError ? (file.last_error || '') : '';
+      entry.retry.hidden = !showError;
       entry.copy.hidden = !validLink(file);
     }
+    // 红字消失时顺手收起错误详情，避免下次失败直接展开旧内容。
+    if (!(file.status === 'failed' && !file.active && !file.queued)) entry.errorBox.open = false;
     entry.check.checked = state.selectAllMatching || state.chosen.has(file.file_id);
   }
 
@@ -1207,8 +1479,18 @@
   // ---------------- 筛选、搜索、分页 ----------------
   async function setFilter(filter) {
     if (!FILTERS.some(item => item.key === filter)) return;
-    if (filter === state.filter) return;
+    if (filter === state.filter) {
+      // 再次点“失败”芯片时清掉原因筛选，回到全部失败文件。
+      if (!state.reasonFilter) return;
+      state.reasonFilter = '';
+      state.page = 1;
+      state.chipKey = '';
+      clearSelection();
+      await loadAlbum('filter');
+      return;
+    }
     state.filter = filter;
+    state.reasonFilter = '';
     state.page = 1;
     state.chipKey = '';
     clearSelection();
@@ -1365,6 +1647,9 @@
     const next = show === undefined ? box.hidden : !!show;
     box.hidden = !next;
     form.hidden = next;
+    // 关闭或重新打开批量导入时清掉上一次的导入摘要。
+    const summary = $('batch-summary');
+    if (summary) summary.textContent = '';
     $('batch-toggle').textContent = next ? '改用单条添加' : '批量粘贴多条链接';
     $('batch-toggle').setAttribute('aria-expanded', next ? 'true' : 'false');
     if (next) $('batch-urls').focus();
@@ -1445,15 +1730,27 @@
     return settings;
   }
 
+  function setSettingsStatus(text, kind) {
+    const node = $('settings-status');
+    if (!node) return;
+    node.textContent = text || '';
+    node.className = 'muted small settings-status' + (kind === 'error' ? ' error' : '');
+  }
+
   async function openSettings() {
     const drawer = $('settings-drawer');
     drawer.hidden = false;
     drawer.setAttribute('aria-hidden', 'false');
-    $('settings-status').textContent = '正在读取设置…';
-    const data = await api('settings');
-    fillSettings(data);
-    $('settings-status').textContent = '';
-    $('set-download-root').focus();
+    setSettingsStatus('正在读取设置…');
+    try {
+      const data = await api('settings');
+      fillSettings(data);
+      setSettingsStatus('');
+      $('set-download-root').focus();
+    } catch (error) {
+      // 抽屉遮住页面，错误必须写在抽屉里，而不是被盖住的顶部提示条。
+      setSettingsStatus('读取设置失败：' + errorText(error), 'error');
+    }
   }
 
   function closeSettings() {
@@ -1463,10 +1760,22 @@
   }
 
   async function saveSettings() {
-    const settings = collectSettings();
-    const data = await api('settings', { settings: settings });
-    $('settings-status').textContent = data.message || '设置已保存';
-    notify(data.message || '设置已保存');
+    let settings;
+    try {
+      settings = collectSettings();
+    } catch (error) {
+      setSettingsStatus(error.message || String(error), 'error');
+      return;
+    }
+    let data;
+    try {
+      data = await api('settings', { settings: settings });
+    } catch (error) {
+      setSettingsStatus('保存设置失败：' + errorText(error), 'error');
+      return;
+    }
+    setSettingsStatus((data && data.message) || '设置已保存');
+    notify((data && data.message) || '设置已保存');
     closeSettings();
     markDirty();
     await refresh();
@@ -1474,13 +1783,91 @@
 
   async function pickDownloadFolder() {
     const initial = ($('set-download-root').value || '').trim();
-    const data = await api('pick-folder', { initial: initial || null });
+    let data;
+    try {
+      data = await api('pick-folder', { initial: initial || null });
+    } catch (error) {
+      setSettingsStatus('选择文件夹失败：' + errorText(error), 'error');
+      return;
+    }
     if (data.path) {
       $('set-download-root').value = data.path;
-      $('settings-status').textContent = '已选择下载目录，保存后生效';
+      setSettingsStatus('已选择下载目录，保存后生效');
     } else {
-      $('settings-status').textContent = '没有选择文件夹';
+      setSettingsStatus('没有选择文件夹');
     }
+  }
+
+  // ---------------- 全局队列抽屉 ----------------
+  function queueRows(data) {
+    const list = Array.isArray(data) ? data
+      : (data && (data.items || data.queue || data.queued || data.files)) || [];
+    return list.filter(item => item && (item.file_id || item.name));
+  }
+
+  function renderQueueItems(rows) {
+    const box = $('queue-list');
+    if (!box) return;
+    if (!rows.length) {
+      box.replaceChildren(el('p', '当前没有排队中的文件', 'side-empty'));
+      return;
+    }
+    const nodes = rows.map(item => {
+      const row = el('div', undefined, 'queue-row');
+      const name = el('strong', item.name || item.file_id, 'queue-name');
+      name.title = item.name || '';
+      const lane = item.lane === 'video' ? '视频' : item.lane === 'image' ? '图片' : '';
+      const meta = el('span', [item.album_title || item.album_id || '', lane].filter(Boolean).join(' · '), 'muted small');
+      const cancel = buttonEl('取消排队', () => guard(() => cancelQueueItem(item)), 'link-btn');
+      cancel.disabled = !item.album_id || !item.file_id;
+      row.append(name, meta, cancel);
+      return row;
+    });
+    box.replaceChildren(...nodes);
+  }
+
+  async function loadQueue() {
+    const status = $('queue-status');
+    if (status) {
+      status.textContent = '正在读取队列…';
+      status.className = 'muted small';
+    }
+    try {
+      const data = await api('queue');
+      const rows = queueRows(data);
+      renderQueueItems(rows);
+      if (status) status.textContent = '共 ' + rows.length + ' 个文件排队中';
+    } catch (error) {
+      if (status) {
+        status.textContent = '读取队列失败：' + errorText(error);
+        status.className = 'muted small error';
+      }
+    }
+  }
+
+  async function openQueueDrawer() {
+    const drawer = $('queue-drawer');
+    if (!drawer) return;
+    drawer.hidden = false;
+    drawer.setAttribute('aria-hidden', 'false');
+    await loadQueue();
+    $('queue-close').focus();
+  }
+
+  function closeQueueDrawer() {
+    const drawer = $('queue-drawer');
+    if (!drawer) return;
+    drawer.hidden = true;
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+
+  async function cancelQueueItem(item) {
+    if (!item || !item.album_id || !item.file_id) return;
+    const data = await api(albumPath(item.album_id, 'cancel-queue'), { file_ids: [item.file_id] });
+    notify((data && data.message) || '已取消排队');
+    markDirty();
+    await loadQueue();
+    await refresh();
   }
 
   // ---------------- 停止服务 ----------------
@@ -1501,12 +1888,16 @@
   function showStopped() {
     state.stopping = true;
     stopPolling();
+    document.body.className = 'service-stopped';
     $('stopped-bar').hidden = false;
     for (const id of ['pause', 'settings-open', 'shutdown', 'add-submit', 'batch-submit',
-                      'quick-image-concurrency', 'quick-video-concurrency']) {
+                      'quick-image-concurrency', 'quick-video-concurrency', 'queued-open',
+                      'host-health-retry', 'banner-dismiss', 'show-failed', 'settings-save',
+                      'queue-refresh']) {
       const node = $(id);
       if (node) node.disabled = true;
     }
+    closeQueueDrawer();
     notify('本地服务已停止，可关闭此标签页');
   }
 
@@ -1534,19 +1925,20 @@
   }
 
   async function showFailed() {
+    const albums = state.albums || [];
+    const failedAlbum = id => albums.some(album => album.id === id && album.failed > 0);
     const last = ((state.snapshot && state.snapshot.recent_failures) || []).slice(-1)[0];
-    if (last) {
-      await openAlbum(last.album_id);
-      await setFilter('failed');
+    let targetId = last && failedAlbum(last.album_id) ? last.album_id : '';
+    if (!targetId && state.albumId && failedAlbum(state.albumId)) targetId = state.albumId;
+    if (!targetId) {
+      const first = albums.find(album => album.failed > 0);
+      targetId = first ? first.id : '';
+    }
+    if (!targetId) {
+      notify('当前没有失败的文件', 'warn');
       return;
     }
-    if (state.album && state.album.album_id === state.albumId && (state.album.counts || {}).failed) {
-      await setFilter('failed');
-      return;
-    }
-    const target = (state.albums || []).find(album => album.failed > 0);
-    if (!target) return;
-    await openAlbum(target.id);
+    await openAlbum(targetId);
     await setFilter('failed');
   }
 
@@ -1559,6 +1951,13 @@
     }
     try {
       await api(paused ? 'queue/resume' : 'queue/pause', {});
+      if (paused) {
+        // 重新运行后，之前的暂停提醒不再适用。
+        if (state.noticeSource === 'pause') clearNotice();
+        else notify('已继续下载');
+      } else {
+        notify('已暂停全部；正在处理的文件会按暂停规则收尾', 'warn', { source: 'pause' });
+      }
       markDirty();
       await refresh();
     } finally {
@@ -1619,6 +2018,12 @@
     $('settings-pick-folder').addEventListener('click', () => guard(pickDownloadFolder));
     $('shutdown').addEventListener('click', () => guard(startShutdown));
     $('show-failed').addEventListener('click', () => guard(showFailed));
+    $('banner-dismiss').addEventListener('click', () => guard(dismissBanner));
+    $('notice-close').addEventListener('click', clearNotice);
+    $('host-health-retry').addEventListener('click', () => guard(clearHostHealth));
+    $('queued-open').addEventListener('click', () => guard(openQueueDrawer));
+    $('queue-close').addEventListener('click', closeQueueDrawer);
+    $('queue-refresh').addEventListener('click', () => guard(loadQueue));
     $('guide-paste').addEventListener('click', () => {
       toggleBatchMode(false);
       $('url').focus();
@@ -1634,7 +2039,11 @@
       const id = state.albumId;
       await api(albumPath(id, 'retry-failed'), {});
       if (id !== state.albumId) return;
-      notify('已提交重试失败的文件');
+      if (state.snapshot && state.snapshot.paused) {
+        notify('已提交重试 · 队列已暂停，点顶栏「继续」开始下载', 'warn');
+      } else {
+        notify('已提交重试失败的文件');
+      }
       markDirty();
       await refresh();
     }));
@@ -1685,6 +2094,7 @@
       if (event.key !== 'Escape') return;
       closeMenus();
       if (!$('settings-drawer').hidden) closeSettings();
+      if (!$('queue-drawer').hidden) closeQueueDrawer();
     });
     // 点菜单项后收起所属菜单；点空白处收起所有菜单。
     document.addEventListener('click', event => {
@@ -1725,6 +2135,21 @@
     stopPolling: stopPolling,
     refresh: refresh,
     pollDelay: pollDelay,
+    notify: notify,
+    clearNotice: clearNotice,
+    statusText: statusText,
+    renderActiveCards: renderActiveCards,
+    renderHostHealth: renderHostHealth,
+    hostHealthRows: hostHealthRows,
+    openQueueDrawer: openQueueDrawer,
+    closeQueueDrawer: closeQueueDrawer,
+    loadQueue: loadQueue,
+    renderQueueItems: renderQueueItems,
+    cancelQueueItem: cancelQueueItem,
+    dismissBanner: dismissBanner,
+    setReasonFilter: setReasonFilter,
+    showFailed: showFailed,
+    togglePause: togglePause,
     openAlbum: openAlbum,
     loadAlbum: loadAlbum,
     refreshAlbum: refreshAlbum,
@@ -1752,6 +2177,7 @@
     openSettings: openSettings,
     closeSettings: closeSettings,
     saveSettings: saveSettings,
+    setSettingsStatus: setSettingsStatus,
     fillSettings: fillSettings,
     collectSettings: collectSettings,
     pickDownloadFolder: pickDownloadFolder,
