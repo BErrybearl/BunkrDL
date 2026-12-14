@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import signal
+import sqlite3
 import sys
 import threading
 import time
 from collections import deque
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -124,6 +128,110 @@ def _format_time(timestamp):
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(timestamp)))
     except (TypeError, ValueError, OverflowError, OSError):
         return "未知"
+
+
+def _checkpoint_database(db_path):
+    """Flush the WAL into the main database so a copied state.db is complete."""
+    with closing(sqlite3.connect(db_path, timeout=5)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def _is_log_file(path):
+    name = path.name
+    return name.endswith(".log") or bool(re.fullmatch(r".+\.log\.\d+", name))
+
+
+def migrate_home(source, target) -> int:
+    """Safely move the legacy state directory into the new home directory."""
+    source = Path(source).expanduser()
+    target = Path(target).expanduser()
+    source_db = source / "state.db"
+    target_db = target / "state.db"
+    if not source.is_dir() or not source_db.is_file():
+        print(f"迁移失败：源目录不存在或没有状态库：{source}", file=sys.stderr)
+        return 1
+    if target_db.exists():
+        print(f"迁移失败：目标目录已存在状态库，拒绝覆盖：{target_db}", file=sys.stderr)
+        return 1
+    lock = JobLock(source_db)
+    moved_names = []
+    skipped = []
+    warnings = []
+    try:
+        with lock:
+            if target_db.exists():
+                print(f"迁移失败：目标目录已存在状态库，拒绝覆盖：{target_db}", file=sys.stderr)
+                return 1
+            _checkpoint_database(source_db)
+            files = [source_db]
+            config_file = source / "config.toml"
+            if config_file.is_file():
+                files.append(config_file)
+            else:
+                skipped.append("config.toml")
+            files.extend(sorted(
+                (path for path in source.iterdir() if path.is_file() and _is_log_file(path)),
+                key=lambda path: path.name))
+            for sidecar in ("state.db-wal", "state.db-shm"):
+                path = source / sidecar
+                if path.is_file():
+                    files.append(path)
+            target.mkdir(parents=True, exist_ok=True)
+            staged = []
+            try:
+                for source_path in files:
+                    temporary = target / ("." + source_path.name + ".migrating")
+                    shutil.copy2(source_path, temporary)
+                    with temporary.open("rb+") as stream:
+                        os.fsync(stream.fileno())
+                    if temporary.stat().st_size != source_path.stat().st_size:
+                        raise OSError(f"文件大小校验失败：{source_path.name}")
+                    staged.append((temporary, target / source_path.name, source_path))
+                placed = []
+                try:
+                    for temporary, destination, _source_path in staged:
+                        os.replace(temporary, destination)
+                        placed.append(destination)
+                except BaseException:
+                    for destination in placed:
+                        destination.unlink(missing_ok=True)
+                    for temporary, _destination, _source_path in staged:
+                        temporary.unlink(missing_ok=True)
+                    raise
+            except BaseException:
+                for temporary, _destination, _source_path in staged:
+                    temporary.unlink(missing_ok=True)
+                raise
+            for _temporary, _destination, source_path in staged:
+                try:
+                    source_path.unlink(missing_ok=True)
+                    moved_names.append(source_path.name)
+                except OSError as exc:
+                    warnings.append(f"未能删除旧文件 {source_path.name}：{exc}")
+    except JobBusy:
+        print(LOCK_BUSY_TEXT, file=sys.stderr)
+        return 4
+    except (OSError, sqlite3.Error) as exc:
+        try:
+            lock.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print(f"迁移失败：{exc}", file=sys.stderr)
+        return 1
+    try:
+        lock.path.unlink(missing_ok=True)
+        source.rmdir()
+    except OSError:
+        pass
+    print("迁移完成：")
+    print(f"  源目录：{source}")
+    print(f"  目标目录：{target}")
+    print(f"  已迁移：{'、'.join(moved_names)}")
+    if skipped:
+        print(f"  未找到（跳过）：{'、'.join(skipped)}")
+    for warning in warnings:
+        print(f"  提示：{warning}")
+    return 0
 
 
 class EventPrinter:
@@ -317,6 +425,12 @@ def main(argv=None) -> int:
     sub.add_argument("file_ids", nargs="+", metavar="文件id")
     sub.add_argument("--path", action="append", default=[], metavar="文件id=路径", help="可重复；单个文件也可直接给路径")
 
+    sub = commands.add_parser("migrate-home", help="安全迁移旧状态目录到新目录")
+    sub.add_argument("--source", default=str(Path.home() / ".workhub" / "bunkrdl"), metavar="目录",
+                     help="旧状态目录（默认 ~/.workhub/bunkrdl）")
+    sub.add_argument("--target", default=str(Path.home() / ".bunkrdl"), metavar="目录",
+                     help="新状态目录（默认 ~/.bunkrdl）")
+
     commands.add_parser("add", help="高级：添加相册或单文件链接").add_argument("album", metavar="链接或相册id")
     for name, option, default in (("download", "--dest", None), ("export", "--out", "video")):
         sub = commands.add_parser(name, help="高级：下载全部文件" if name == "download" else "高级：生成下载链接")
@@ -332,6 +446,8 @@ def main(argv=None) -> int:
         args = parser.parse_args(argv)
         if getattr(args, "album", None):
             album_id(args.album)
+        if args.command == "migrate-home":
+            return migrate_home(args.source, args.target)
         kinds = parse_kinds(args.kinds) if getattr(args, "kinds", None) is not None else None
         config = load_config(args.config)
         if args.db:

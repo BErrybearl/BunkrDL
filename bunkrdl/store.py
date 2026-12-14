@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import fields
 from pathlib import Path
 
@@ -47,6 +47,24 @@ def file_record(store, album_id, file_id):
                  if record.file_id == file_id), None)
 
 
+def read_file_name_map(db_path, album_id):
+    """Read an album's file_id -> name from an existing database, read-only.
+
+    Used by callers without an open store (for example download_url). Never
+    creates, migrates or writes the database; returns None when it cannot be
+    opened as a database.
+    """
+    try:
+        uri = Path(db_path).expanduser().resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute(
+                'SELECT file_id, name FROM files WHERE album_id=? ORDER BY rowid',
+                (album_id,)).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+    return {row[0]: row[1] for row in rows}
+
+
 class Store:
     def __init__(self, db_path):
         if str(db_path) != ":memory:":
@@ -87,7 +105,6 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_files_album_status ON files(album_id, status);
                 CREATE INDEX IF NOT EXISTS idx_files_album_kind ON files(album_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_files_local_path ON files(local_path);
                 CREATE INDEX IF NOT EXISTS idx_work_items_state_seq
                     ON work_items(state, seq, work_id);
             """)
@@ -100,7 +117,7 @@ class Store:
             self._init_path_index()
 
     def _migrate_files(self):
-        """Bring an older database to schema v1 (called inside the init transaction)."""
+        """Bring an older database to the current schema (inside the init transaction)."""
         db = self._db
         columns = {row['name'] for row in db.execute('PRAGMA table_info(files)')}
         if 'last_action' not in columns:
@@ -122,6 +139,12 @@ class Store:
                 if cursor.rowcount:
                     db.execute('DELETE FROM meta WHERE key=?', (key,))
             db.execute('PRAGMA user_version=1')
+            version = 1
+        if version < 2:
+            # Schema v2: every path lookup goes through idx_files_local_path_key;
+            # the old single-column index only adds write overhead.
+            db.execute('DROP INDEX IF EXISTS idx_files_local_path')
+            db.execute('PRAGMA user_version=2')
         db.execute('CREATE INDEX IF NOT EXISTS idx_work_items_state_seq '
                    'ON work_items(state, seq, work_id)')
 
@@ -293,21 +316,29 @@ class Store:
                 raise KeyError(album_id)
 
     def add_work_items(self, rows) -> list[WorkItem]:
-        added = []
+        rows = list(rows)
+        for _album_id, _file_id, action, lane in rows:
+            self._validate_work({'action': action, 'lane': lane})
+        if not rows:
+            return []
+        now = time.time()
         with self._write() as db:
+            start = db.execute('SELECT COALESCE(MAX(work_id), 0) FROM work_items').fetchone()[0]
+            added_ids = []
             # AUTOINCREMENT keeps FIFO identities monotonic even after an empty queue.
             for album_id, file_id, action, lane in rows:
-                self._validate_work({'action': action, 'lane': lane})
                 cursor = db.execute(
                     "INSERT INTO work_items (album_id, file_id, action, seq, state, lane, created_at) "
                     "VALUES (?, ?, ?, 0, 'queued', ?, ?) ON CONFLICT(album_id, file_id) DO NOTHING",
-                    (album_id, file_id, action, lane, time.time()))
+                    (album_id, file_id, action, lane, now))
                 if cursor.rowcount:
-                    work_id = cursor.lastrowid
-                    db.execute('UPDATE work_items SET seq=? WHERE work_id=?', (work_id, work_id))
-                    row = db.execute('SELECT * FROM work_items WHERE work_id=?', (work_id,)).fetchone()
-                    added.append(WorkItem(**dict(row)))
-        return added
+                    added_ids.append(cursor.lastrowid)
+            if not added_ids:
+                return []
+            # seq mirrors work_id for FIFO order; update and read back per batch.
+            db.execute('UPDATE work_items SET seq=work_id WHERE work_id > ?', (start,))
+            return [WorkItem(**dict(row)) for row in db.execute(
+                'SELECT * FROM work_items WHERE work_id > ? ORDER BY work_id', (start,))]
 
     def list_work_items(self, states=None) -> list[WorkItem]:
         query, params = 'SELECT * FROM work_items', []
@@ -377,6 +408,12 @@ class Store:
             row = self._db.execute(f'SELECT {_FILE_COLUMNS} FROM files WHERE album_id=? AND file_id=?',
                                    (album_id, file_id)).fetchone()
             return FileRecord(**dict(row)) if row is not None else None
+
+    def file_name_map(self, album_id: str) -> dict[str, str]:
+        """All file ids of one album mapped to their raw names, in album order."""
+        with self._lock:
+            return {row[0]: row[1] for row in self._db.execute(
+                'SELECT file_id, name FROM files WHERE album_id=? ORDER BY rowid', (album_id,))}
 
     def is_local_path_claimed(self, path_str: str, exclude: tuple[str, str] | None = None) -> bool:
         where = ("local_path IS NOT NULL AND local_path <> '' "
@@ -600,4 +637,9 @@ class Store:
             if self._closed:
                 return
             self._closed = True
+            try:
+                # Let SQLite refresh planner statistics when it thinks it helps.
+                self._db.execute('PRAGMA optimize')
+            except Exception:
+                pass
             self._db.close()

@@ -9,6 +9,7 @@ os.environ["BUNKRDL_HOME"] = os.path.join(tempfile.gettempdir(), f"bunkrdl-tests
 import contextlib
 import io
 import signal
+import sqlite3
 import sys
 import types
 import unittest
@@ -612,6 +613,68 @@ class HelpTests(CliTestCase):
             self.assertNotIn(phrase, text)
         self.assertIn("检查外部下载文件夹", text)
         self.assertIn("链接已生成", text)
+
+
+class MigrateHomeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.source = self.root / 'legacy' / 'bunkrdl'
+        self.source.mkdir(parents=True)
+        self.target = self.root / 'new' / 'bunkrdl'
+        with contextlib.closing(sqlite3.connect(self.source / 'state.db')) as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)')
+            conn.execute("INSERT INTO meta VALUES ('k', 'v')")
+            conn.commit()
+        (self.source / 'config.toml').write_text('web_port = 8766\n', encoding='utf-8')
+        (self.source / 'web.log').write_text('line\n', encoding='utf-8')
+        (self.source / 'web.log.1').write_text('old\n', encoding='utf-8')
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(['migrate-home', *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_migrates_database_config_and_logs_and_reports_summary(self):
+        code, out, err = self.run_cli('--source', str(self.source), '--target', str(self.target))
+        self.assertEqual(code, 0, err)
+        for name in ('state.db', 'config.toml', 'web.log', 'web.log.1'):
+            self.assertTrue((self.target / name).is_file(), name)
+            self.assertFalse((self.source / name).exists(), name)
+        self.assertFalse(self.source.exists())
+        with contextlib.closing(sqlite3.connect(self.target / 'state.db')) as conn:
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='k'").fetchone(), ('v',))
+        self.assertIn(str(self.target), out)
+        self.assertIn('state.db', out)
+
+    def test_refuses_to_overwrite_existing_target_database(self):
+        self.target.mkdir(parents=True)
+        target_db = self.target / 'state.db'
+        target_db.write_bytes(b'keep-me')
+        code, out, err = self.run_cli('--source', str(self.source), '--target', str(self.target))
+        self.assertNotEqual(code, 0)
+        self.assertIn('拒绝覆盖', err)
+        self.assertEqual(target_db.read_bytes(), b'keep-me')
+        self.assertTrue((self.source / 'state.db').is_file())
+
+    def test_missing_source_database_fails(self):
+        empty = self.root / 'empty'
+        empty.mkdir()
+        code, out, err = self.run_cli('--source', str(empty), '--target', str(self.target))
+        self.assertNotEqual(code, 0)
+        self.assertIn('没有状态库', err)
+        self.assertFalse((self.target / 'state.db').exists())
+
+    def test_source_job_lock_blocks_migration(self):
+        with JobLock(self.source / 'state.db'):
+            code, out, err = self.run_cli('--source', str(self.source), '--target', str(self.target))
+        self.assertEqual(code, 4)
+        self.assertIn('另一个任务正在运行', err)
+        self.assertTrue((self.source / 'state.db').is_file())
+        self.assertFalse((self.target / 'state.db').exists())
 
 
 class ProgressTests(unittest.TestCase):

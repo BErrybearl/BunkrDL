@@ -5,9 +5,7 @@ import csv
 import inspect
 import math
 import os
-import sqlite3
 import time
-from contextlib import closing
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,7 +15,7 @@ from .guard import quick_delay
 from .names import unique_names
 from .messages import describe_error, error_detail, error_kind
 from .models import BunkrError, ChallengeRequired, ExportResult, RateLimited, TransientError
-from .store import file_record
+from .store import file_record, read_file_name_map
 from .worktypes import FAILED, INTERRUPTED, OK, ItemResult, WorkContext
 
 # Kept as a module-level alias: callers may still import export._detail.
@@ -50,22 +48,20 @@ def _named_url(url, name):
 def download_url(record, config, names: dict[str, str] | None = None) -> str:
     """Format a saved link using the same whole-album names as CLI volumes.
 
-    Callers with an open store should pass unique_names(store.list_files(...)).
-    Otherwise read the configured database without migrations or writes.
+    Callers with an open store pass unique_names(store.list_files(...)) or
+    store.file_name_map(...). Without names, read the configured database
+    through store.read_file_name_map without migrations or writes.
     """
     if not record.link_url:
         return ''
     if names is None:
         # Fallback for callers without an open store. Normal callers pass names,
         # so the hot path never opens a second SQLite connection.
-        try:
-            uri = Path(config.state_db).expanduser().resolve().as_uri() + '?mode=ro'
-            with closing(sqlite3.connect(uri, uri=True)) as db:
-                rows = db.execute('SELECT file_id, name FROM files WHERE album_id=? ORDER BY rowid',
-                                  (record.album_id,)).fetchall()
-            names = unique_names(SimpleNamespace(file_id=ident, name=name) for ident, name in rows)
-        except (sqlite3.Error, OSError):
+        mapping = read_file_name_map(getattr(config, 'state_db', ''), record.album_id)
+        if mapping is None:
             return ''
+        names = unique_names(SimpleNamespace(file_id=ident, name=name)
+                             for ident, name in mapping.items())
     return _named_url(record.link_url, names[record.file_id])
 
 

@@ -661,6 +661,11 @@ class SingleLinkTests(unittest.TestCase):
             self.assertEqual(parse_qs(urlsplit(url).query)['n'], ['片段 (3).mp4'])
             self.assertEqual(path.read_bytes(), before)
 
+    def test_download_url_with_missing_database_returns_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            row = record('1', link_url='https://cdn.test/1?token=fresh')
+            self.assertEqual(download_url(row, Config(state_db=str(Path(temp) / 'missing.db'))), '')
+
 
 if __name__ == '__main__':
     unittest.main()
