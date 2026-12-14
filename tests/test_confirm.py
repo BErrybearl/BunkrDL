@@ -6,6 +6,7 @@ os.environ["BUNKRDL_HOME"] = os.path.join(tempfile.gettempdir(), f"bunkrdl-tests
 
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from bunkrdl.confirm import mark_done
 from bunkrdl.models import Album, AlbumFile
 from bunkrdl.store import Store
@@ -35,6 +36,17 @@ class ConfirmationTests(unittest.TestCase):
                 self.assertEqual(row.status, 'done')
                 self.assertEqual(row.local_path, str(path))
                 self.assertIsNone(row.last_error)
+
+    def test_small_confirmation_uses_indexed_lookup_and_claim_check(self):
+        path = self.folder / 'small.bin'
+        path.write_bytes(b'checked')
+        self.store.update_file('a', '1', local_path=str(path))
+        with patch.object(self.store, 'local_path_owners',
+                          side_effect=AssertionError('全量路径归属不应被调用')), \
+                patch.object(self.store, 'list_albums',
+                             side_effect=AssertionError('不应扫描相册')):
+            self.assertEqual(mark_done(self.store, 'a', ['1']), 1)
+        self.assertEqual(self.store.get_file('a', '1').status, 'done')
 
     def test_missing_recorded_or_explicit_path_is_rejected(self):
         for explicit in (False, True):

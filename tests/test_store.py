@@ -51,9 +51,12 @@ class StoreTests(unittest.TestCase):
         for name, columns in {
             'idx_files_album_status': ['album_id', 'status'],
             'idx_files_album_kind': ['album_id', 'kind'],
-            'idx_files_local_path': ['local_path'],
         }.items():
             self.assertEqual([row['name'] for row in db.execute(f'PRAGMA index_info({name})')], columns)
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_files_local_path'"
+        ).fetchall(), [])
         with closing(Store(':memory:')) as memory:
             self.assertEqual(memory._db.execute('PRAGMA journal_mode').fetchone()[0], 'memory')
 
@@ -65,6 +68,29 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.get_file('b', '2'))
         self.assertEqual(self.store.album_counts('a'), {**dict.fromkeys(STATUSES, 0), 'pending': 1, 'exported': 1})
         self.assertEqual(self.store.album_counts('missing'), dict.fromkeys(STATUSES, 0))
+
+    def test_file_name_map_returns_raw_names_in_album_order(self):
+        self.assertEqual(self.store.file_name_map('a'), {'1': '视频.mp4', '2': '图.jpg'})
+        self.assertEqual(self.store.file_name_map('missing'), {})
+
+    def test_close_optimizes_and_still_closes_if_optimize_fails(self):
+        store = Store(':memory:')
+        statements = []
+
+        class FakeDb:
+            def execute(self, statement):
+                statements.append(statement)
+                if statement == 'PRAGMA optimize':
+                    raise sqlite3.OperationalError('busy')
+
+            def close(self):
+                statements.append('close')
+
+        store._db = FakeDb()
+        store.close()
+        self.assertEqual(statements, ['PRAGMA optimize', 'close'])
+        store.close()
+        self.assertEqual(statements, ['PRAGMA optimize', 'close'])
 
     def test_album_kind_counts_and_error_summary(self):
         self.store.upsert_album(Album('k', '分类', 'url', [
@@ -245,9 +271,13 @@ class StoreTests(unittest.TestCase):
                 db.execute('ALTER TABLE files DROP COLUMN last_action')
                 db.execute("INSERT INTO meta VALUES ('web:a:last_action:1','link')")
                 db.execute("INSERT INTO meta VALUES ('web:a:last_action:2','download')")
+                db.execute('CREATE INDEX IF NOT EXISTS idx_files_local_path ON files(local_path)')
                 db.execute('PRAGMA user_version=0')
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 1)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(self.store._db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_files_local_path'"
+        ).fetchall(), [])
         self.assertEqual(self.store.get_file('a', '1').last_action, 'link')
         self.assertEqual(self.store.get_file('a', '2').last_action, 'download')
         self.assertIsNone(self.store.get_meta('web:a:last_action:1'))
@@ -271,6 +301,7 @@ class StoreTests(unittest.TestCase):
         rows = [('a', '1', 'download', 'video'), ('a', '2', 'link', 'image')]
         added = self.store.add_work_items(rows + [rows[0]])
         self.assertEqual([w.file_id for w in added], ['1', '2'])
+        self.assertEqual([w.seq for w in added], [w.work_id for w in added])
         self.assertEqual(self.store.add_work_items([('a', '1', 'link', 'video')]), [])
         self.store.replace_work_action(added[0].work_id, 'link')
         self.store.update_work_item(added[0].work_id, state='running')
