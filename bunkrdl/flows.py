@@ -339,8 +339,13 @@ def download_once(ctx: WorkContext, album_id, file_id, *, names=None) -> ItemRes
                     return ItemResult(INTERRUPTED)
                 continue
             message = describe_error(kind, _detail(error), **error_context(error))
-            ctx.store.update_file(album_id, file_id, status='failed', last_error=message,
-                                  link_url=None, link_expires=None)
+            current = file_record(ctx.store, album_id, file_id)
+            # The downloader already persists its own body failure; writing the
+            # same failed row a second time only adds a redundant transaction.
+            if current is None or current.status != 'failed' or current.last_error != message:
+                ctx.store.update_file(album_id, file_id, status='failed', last_error=message,
+                                      link_url=None, link_expires=None)
             ctx.store.remember_action(album_id, file_id, 'download')
             return ItemResult(FAILED, error_kind=kind, message=message,
-                              retry_after=getattr(error, 'retry_after', None))
+                              retry_after=getattr(error, 'retry_after', None),
+                              host=getattr(error, 'host', None))

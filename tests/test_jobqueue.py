@@ -418,23 +418,60 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.q.snapshot()['consecutive_failures'], 1)
         self.assertFalse(self.q.snapshot()['paused'])
 
-    def test_dead_cdn_host_failures_do_not_pause_the_queue(self):
-        # One node blackholing its files must not stop the whole queue: its
-        # failures are reported (so they can be retried) but never trip the
-        # consecutive-failure latch that pauses every lane.
+    def test_dead_cdn_host_failures_are_deferred_without_pausing_the_queue(self):
+        # One node blackholing its files must not stop the whole queue or mark
+        # the files failed: each is put back with a ready_at, so a healthy album
+        # (or a recovered node) can still make progress.
         self.add(('1', '2', '3', '4'))
         self.q.set_concurrency('image', 1)
         self.begin(('1', '2', '3', '4'))
         for index, file_id in enumerate(('1', '2', '3'), 1):
             self.ops.wait_calls(index)
             self.ops.finish('a', file_id,
-                            ItemResult(FAILED, 'host_unavailable', 'CDN 节点无响应：dead.cdn.cr'))
+                            ItemResult(FAILED, 'host_unavailable', 'CDN 节点无响应：dead.cdn.cr',
+                                       host='dead.cdn.cr'))
+            self.assertEqual(self.store.records['a', file_id].status, 'pending')
+        # The three deferred files do not block the fourth one: it started
+        # immediately instead of waiting out their host cooldown.
         self.ops.wait_calls(4)
+        self.assertEqual(self.ops.calls[-1][1], '4')
         snap = self.q.snapshot()
         self.assertFalse(snap['paused'])
         self.assertEqual(snap['consecutive_failures'], 0)
-        self.assertEqual(len([e for e in self.q.events()['events'] if e['type'] == 'failed']), 3)
+        self.assertEqual(snap['deferred'], 3)
+        self.assertEqual(len([e for e in self.q.events()['events'] if e['type'] == 'failed']), 0)
+        self.assertEqual(len([e for e in self.q.events()['events'] if e['type'] == 'deferred']), 3)
         self.ops.finish('a', '4')
+        self.idle()
+        self.clock.advance(15)
+        with self.q._wake:
+            self.q._wake.notify_all()
+        self.ops.wait_calls(5)
+        self.assertEqual(self.ops.calls[-1][1], '1')
+        self.q.cancel_album('a')
+        self.ops.finish_all()
+        self.idle()
+
+    def test_host_deferral_does_not_block_another_album(self):
+        self.add(('1', '2'))
+        self.add(('v',), album='b', kind='image')
+        self.q.set_concurrency('image', 1)
+        self.q.start()
+        self.q.pause_all()
+        self.q.enqueue('a', ['1', '2'], 'download')
+        self.q.enqueue('b', ['v'], 'download')
+        self.q.resume_all()
+        self.ops.wait_calls(1)
+        self.ops.finish('a', '1', ItemResult(FAILED, 'host_unavailable',
+                                             'CDN 节点无响应：dead.cdn.cr', host='dead.cdn.cr'))
+        # Album a's file waits for its node; album b must not wait behind it.
+        self.ops.wait_calls(2)
+        self.assertEqual(self.ops.calls[-1][:2], ('b', 'v'))
+        self.assertEqual(self.q.snapshot()['deferred'], 1)
+        self.assertEqual(self.q.snapshot()['consecutive_failures'], 0)
+        self.q.cancel_album('a')
+        self.q.cancel_album('b')
+        self.ops.finish_all()
         self.idle()
 
     def test_challenge_pauses_both_lanes_immediately(self):
@@ -892,7 +929,8 @@ class CoordinatorTests(unittest.TestCase):
         batch['events'][-1]['message'] = 'mutated'
         self.assertEqual(self.q.events(519)['events'][0]['message'], '已继续')
         self.assertEqual(set(self.q.snapshot()), {'paused', 'pause_kind', 'pause_reason', 'stopping',
-            'lanes', 'active', 'speed', 'queued', 'queued_by_album', 'consecutive_failures', 'recent_failures'})
+            'lanes', 'active', 'speed', 'queued', 'queued_by_album', 'consecutive_failures',
+            'recent_failures', 'gate', 'host_health', 'deferred'})
         self.assertTrue(all({'work_id', 'album_id', 'file_id', 'action', 'name', 'sequence', 'time', 'type', 'message'}
                             <= e.keys() for e in batch['events']))
 
@@ -1125,7 +1163,8 @@ class CoordinatorTests(unittest.TestCase):
             return client
 
         self.q.client_factory = factory
-        self.add(('1',))
+        self.add(('1', '2'))
+        self.q.set_concurrency('image', 1)
         self.q.start()
         self.q.pause_all()
         self.q.enqueue('a', ['1'], 'download')
@@ -1135,9 +1174,15 @@ class CoordinatorTests(unittest.TestCase):
         self.ops.finish('a', '1', ItemResult(FAILED, 'transient', '网络不稳定'))
         self.idle()
         self.assertEqual(resets, ['reset'])
-        # A pause can hide a proxy change; continuing rebuilds every slot pool.
+        # A pause can hide a proxy change; continuing no longer touches another
+        # worker's client. The next file in that same slot rebuilds its own pool.
         self.q.resume_all()
+        self.assertEqual(resets, ['reset'])
+        self.q.enqueue('a', ['2'], 'download')
+        self.ops.wait_calls(2)
         self.assertEqual(resets, ['reset', 'reset'])
+        self.ops.finish_all()
+        self.idle()
 
     def test_purge_album_rejects_queued_and_running_work(self):
         self.add(('1', '2'))

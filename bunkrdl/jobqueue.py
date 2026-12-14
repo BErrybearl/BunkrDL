@@ -36,6 +36,8 @@ class _StoreLease:
     def __init__(self, store):
         self.store = store
         self.lock = threading.RLock()
+        self._idle = threading.Condition(self.lock)
+        self._inflight = 0
         self.closed = False
 
     def __getattr__(self, name):
@@ -45,17 +47,26 @@ class _StoreLease:
             method = getattr(self.store, name)
 
         def call(*args, **kwargs):
-            # Only the closed check is serialized; a slow SQLite call must not
-            # keep the owner (or another worker) waiting behind the lease lock.
+            # Only the closed check and the in-flight counter are serialized; a
+            # slow SQLite call must not keep another worker behind the lock.
             with self.lock:
                 if self.closed:
                     raise _StoreClosed('状态库访问已结束')
-            return method(*args, **kwargs)
+                self._inflight += 1
+            try:
+                return method(*args, **kwargs)
+            finally:
+                with self.lock:
+                    self._inflight -= 1
+                    if not self._inflight:
+                        self._idle.notify_all()
         return call
 
-    def revoke(self):
+    def revoke(self, timeout=5.0):
+        """Mark closed, then briefly let in-flight calls finish on their own."""
         with self.lock:
             self.closed = True
+            return self._idle.wait_for(lambda: not self._inflight, timeout)
 
 
 class Coordinator:
@@ -77,6 +88,7 @@ class Coordinator:
         # Bunkr limits the exit IP, so one gate covers both lanes.
         self._gate = RateLimitGate(config.web_cooldown, self._lease,
                                    cap=config.ratelimit_cooldown_max, clock=clock)
+        self._gate.set_pause_after(config.ratelimit_pause_after)
         self._lanes = {
             'image': LaneLimiter('image', config.image_concurrency, self._lease,
                                  gap_min=config.image_gap, clock=clock, gate=self._gate),
@@ -85,6 +97,11 @@ class Coordinator:
                                  clock=clock, gate=self._gate),
         }
         self._items, self._active, self._clients = {}, {}, {}
+        # Work id -> (ready_at, host, defer_count) for host-level deferrals.
+        self._deferred = {}
+        self._rr_cursor = {lane: None for lane in self._lanes}
+        self._client_epochs = {}
+        self._session_epoch = 0
         self._names_by_album = {}
         self._names_data_version = None
         self._names_checked = False
@@ -118,6 +135,7 @@ class Coordinator:
             self.store.reset_running_work()
             self.store.recover_interrupted()
             self._items = {w.work_id: w for w in self.store.list_work_items()}
+            self._deferred.clear()
             for lane in self._lanes.values():
                 lane.load()
             self._gate.load()
@@ -352,6 +370,7 @@ class Coordinator:
                 self.store.delete_work_items([w.work_id for w in targets])
                 for work in targets:
                     self._items.pop(work.work_id, None)
+                    self._deferred.pop(work.work_id, None)
                     self._emit('cancelled', work, message='已取消排队')
                 if targets:
                     self._wake.notify_all()
@@ -362,6 +381,8 @@ class Coordinator:
     def cancel_album(self, album_id):
         with self._wake:
             self._ensure_open()
+            if not self._initialized:
+                self._initialize()
             targets = [w for w in self._items.values() if w.album_id == album_id]
             if not targets:
                 return 0
@@ -371,6 +392,7 @@ class Coordinator:
                 self.store.delete_work_items(queued)
                 for work_id in queued:
                     work = self._items.pop(work_id)
+                    self._deferred.pop(work_id, None)
                     self._emit('cancelled', work, message='已取消排队')
                 for work in targets:
                     active = self._active.get(work.work_id)
@@ -445,6 +467,9 @@ class Coordinator:
         def gone(entry):
             return entry['album_id'] == album_id and (wanted is None or entry['file_id'] in wanted)
 
+        for work_id in [work_id for work_id, work in self._items.items()
+                        if gone({'album_id': work.album_id, 'file_id': work.file_id})]:
+            self._deferred.pop(work_id, None)
         kept = [entry for entry in self._failures if not gone(entry)]
         if len(kept) != len(self._failures):
             self._failures = deque(kept, maxlen=20)
@@ -455,6 +480,81 @@ class Coordinator:
         if len(events) != len(self._events):
             self._events.clear()
             self._events.extend(events)
+        self._maybe_clear_failures_pause()
+
+    def _maybe_clear_failures_pause(self):
+        """An automatic failure pause ends once there is no work left to block."""
+        if not (self._paused and self._pause_kind == 'failures'):
+            return False
+        queued = any(work.state == QUEUED for work in self._items.values())
+        if queued and self._failures:
+            return False
+        self._paused, self._pause_kind, self._pause_reason = False, None, None
+        self._persist_pause(None)
+        self._consecutive = 0
+        self._emit('resumed', message='已继续')
+        return True
+
+    def prune_failure(self, album_id, file_ids=None):
+        """Forget failure-memory entries for one album (or selected files)."""
+        with self._lock:
+            wanted = None if file_ids is None else set(file_ids)
+
+            def gone(entry):
+                return (entry['album_id'] == album_id
+                        and (wanted is None or entry['file_id'] in wanted))
+
+            kept = [entry for entry in self._failures if not gone(entry)]
+            removed = len(self._failures) - len(kept)
+            if removed:
+                self._failures = deque(kept, maxlen=20)
+                self._maybe_clear_failures_pause()
+            return removed
+
+    def list_queue(self, limit=200):
+        """Queued work, FIFO, including each item's host deferral state."""
+        try:
+            limit = max(0, int(limit))
+        except (TypeError, ValueError):
+            limit = 200
+        with self._lock:
+            rows = []
+            for work in sorted(self._items.values(), key=lambda w: w.seq):
+                if work.state != QUEUED:
+                    continue
+                entry = self._deferred.get(work.work_id)
+                active = self._active.get(work.work_id)
+                rows.append({'work_id': work.work_id, 'album_id': work.album_id,
+                             'file_id': work.file_id, 'action': work.action,
+                             'lane': work.lane, 'seq': work.seq, 'state': work.state,
+                             'name': active['public']['name'] if active else None,
+                             'ready_at': entry[0] if entry else None,
+                             'host': entry[1] if entry else None,
+                             'deferred': entry is not None})
+                if len(rows) >= limit:
+                    break
+            return rows
+
+    def dismiss_auto_pause(self):
+        """Dismiss a scheduler-caused pause; a user pause stays in force."""
+        with self._wake:
+            self._ensure_open()
+            if self._paused and self._pause_kind != 'user':
+                return self.resume_all()
+            return self.snapshot()
+
+    def clear_host_health(self, host=None):
+        """Clear one/all dead CDN nodes and wake the files deferred for them."""
+        from .downloader import clear_host_health as clear_dead, host_health_snapshot
+        with self._wake:
+            self._ensure_open()
+            clear_dead(host)
+            now = self.clock()
+            for work_id, (ready_at, entry_host, count) in list(self._deferred.items()):
+                if host is None or entry_host == host:
+                    self._deferred[work_id] = (now, entry_host, count)
+            self._wake.notify_all()
+            return host_health_snapshot()
 
     def _pause(self, kind, reason, work=None):
         if self._paused and kind != 'challenge':
@@ -483,7 +583,10 @@ class Coordinator:
     def resume_all(self):
         with self._wake:
             self._ensure_open()
-            limited = self._pause_kind == 'ratelimit'
+            # A rate-limit pause may have been covered by another pause kind;
+            # the streak still decides whether the gate starts over.
+            limited = (self._pause_kind == 'ratelimit'
+                       or self._gate.streak >= max(1, self.config.ratelimit_pause_after))
             self._paused, self._pause_kind, self._pause_reason = False, None, None
             self._persist_pause(None)
             self._consecutive = 0
@@ -492,14 +595,10 @@ class Coordinator:
                 # cooldown and let a single file test the water first.
                 self._gate.reset()
             # A long pause or a changed proxy must not resume on a half-open
-            # TLS connection kept by a slot's old pool.
-            for client in self._clients.values():
-                reset = getattr(client, 'reset_session', None)
-                if callable(reset):
-                    try:
-                        reset()
-                    except Exception:
-                        pass
+            # TLS connection kept by a slot's old pool. Workers own their own
+            # sessions, so publish an epoch instead of resetting another slot's
+            # client from this thread; each slot rebuilds before its next work.
+            self._session_epoch += 1
             self._emit('resumed', message='已继续')
             self._wake.notify_all()
             return self.snapshot()
@@ -524,6 +623,7 @@ class Coordinator:
                                           for lane, value in settings.items()})
                 self._throttle.set_interval(config.web_request_interval)
                 self._gate.set_base(config.web_cooldown)
+                self._gate.set_pause_after(config.ratelimit_pause_after)
                 # The consecutive-failure threshold must apply without a restart.
                 self.config.fail_pause_after = config.fail_pause_after
                 for lane, value in settings.items():
@@ -534,6 +634,7 @@ class Coordinator:
                 self._release()
 
     def snapshot(self):
+        from .downloader import host_health_snapshot
         with self._lock:
             active = [dict(a['public']) for a in self._active.values()]
             now = self.clock()
@@ -542,13 +643,17 @@ class Coordinator:
                 if samples and now - samples[-1][0] > self.SAMPLE_WINDOW:
                     item['speed'] = 0
             queued = Counter(w.album_id for w in self._items.values() if w.state == QUEUED)
+            deferred = sum(1 for work_id in self._deferred
+                           if work_id in self._items and self._items[work_id].state == QUEUED)
             return {'paused': self._paused, 'pause_kind': self._pause_kind,
                     'pause_reason': self._pause_reason,
                     'stopping': self._closed or any(a['stop'].is_set() for a in self._active.values()),
                     'lanes': {key: lane.snapshot() for key, lane in self._lanes.items()},
                     'active': active, 'speed': sum(a['speed'] for a in active),
                     'queued': sum(queued.values()), 'queued_by_album': dict(queued),
-                    'consecutive_failures': self._consecutive, 'recent_failures': copy.deepcopy(list(self._failures))}
+                    'consecutive_failures': self._consecutive, 'recent_failures': copy.deepcopy(list(self._failures)),
+                    'gate': self._gate.snapshot(), 'host_health': host_health_snapshot(),
+                    'deferred': deferred}
 
     def events(self, since=0):
         with self._lock:
@@ -633,10 +738,51 @@ class Coordinator:
             deadlines.append(now + remaining)
         for lane in self._lanes.values():
             deadlines.extend(ready for ready in lane.ready_at if ready > now)
+        for work_id, entry in self._deferred.items():
+            if entry[0] > now and work_id in self._items:
+                deadlines.append(entry[0])
         if deadlines:
             return max(0.0, min(deadlines) - now)
         if not self._items or not self._initialized:
             return 1.0
+        return None
+
+    def _ready_groups(self, now):
+        """Ready queued work grouped by lane and album, FIFO inside each album."""
+        groups = {}
+        for work in sorted(self._items.values(), key=lambda w: w.seq):
+            if work.state != QUEUED:
+                continue
+            entry = self._deferred.get(work.work_id)
+            if entry is not None and entry[0] > now:
+                continue
+            groups.setdefault(work.lane, {}).setdefault(work.album_id, []).append(work)
+        return groups
+
+    def _pick_work(self, now):
+        """Pick one ready item, rotating across albums within each lane.
+
+        FIFO inside an album keeps a release readable, while the per-lane album
+        cursor stops a large or stalled album from hogging every slot. Host
+        deferrals are simply absent from the ready groups until their deadline.
+        """
+        groups = self._ready_groups(now)
+        for lane, albums in groups.items():
+            busy = {a['slot'] for a in self._active.values()
+                    if a['public']['lane'] == lane}
+            slot = self._lanes[lane].available_slot(busy)
+            if slot is None:
+                continue
+            order = sorted(albums)
+            cursor = self._rr_cursor.get(lane)
+            if cursor in albums:
+                start = order.index(cursor) + 1
+            else:
+                after = [album for album in order if cursor is None or album > cursor]
+                start = order.index(after[0]) if after else 0
+            for offset in range(len(order)):
+                album_id = order[(start + offset) % len(order)]
+                return albums[album_id][0], slot
         return None
 
     def _dispatch(self):
@@ -646,15 +792,15 @@ class Coordinator:
         if not gate.allows(len(self._active)):
             return
         started = 0
-        for work in sorted(self._items.values(), key=lambda w: w.seq):
-            if work.state != QUEUED:
-                continue
+        while True:
             if gate.probe and started:
                 break
-            busy = {a['slot'] for a in self._active.values() if a['public']['lane'] == work.lane}
-            slot = self._lanes[work.lane].available_slot(busy)
-            if slot is None:
-                continue
+            if not gate.allows(len(self._active)):
+                break
+            picked = self._pick_work(self.clock())
+            if picked is None:
+                break
+            work, slot = picked
             self._own()
             get_file = getattr(self.store, 'get_file', None)
             if callable(get_file):
@@ -664,16 +810,19 @@ class Coordinator:
                                if r.file_id == work.file_id), None)
             if record is None or record.status not in ('pending', 'failed', 'exported'):
                 self.store.delete_work_items([work.work_id])
-                del self._items[work.work_id]
+                self._items.pop(work.work_id, None)
+                self._deferred.pop(work.work_id, None)
                 continue
             self.store.update_work_item(work.work_id, state=RUNNING)
             self.store.remember_action(work.album_id, work.file_id, work.action)
             work.state = RUNNING
+            self._rr_cursor[work.lane] = work.album_id
             public = dict(work_id=work.work_id, album_id=work.album_id, file_id=work.file_id,
                           name=record.name, action=work.action, lane=work.lane, bytes=0,
                           total=record.size, speed=0)
             active = dict(public=public, samples=deque(), stop=threading.Event(),
-                          slot=slot, cancelled=False, linked=False)
+                          slot=slot, cancelled=False, linked=False, deferred=False,
+                          gate_epoch=self._gate.epoch)
             self._active[work.work_id] = active
             started += 1
             self._emit('started', work, message='开始下载' if work.action == DOWNLOAD else '正在获取下载链接')
@@ -704,10 +853,13 @@ class Coordinator:
                     self._names_data_version = version
                 self._names_checked = True
             names = self._names_by_album.get(album_id)
-            if names is None:
-                names = unique_names(ctx.store.list_files(album_id))
-                self._names_by_album[album_id] = names
-            ctx.names = names
+        if names is None:
+            # A whole-album scan is slow; never hold the scheduler lock over it.
+            names = unique_names(ctx.store.list_files(album_id))
+            with self._lock:
+                self._names_by_album.setdefault(album_id, names)
+                names = self._names_by_album[album_id]
+        ctx.names = names
         return flows.download_once(ctx, album_id, file_id)
 
     def _execute(self, work, active):
@@ -719,6 +871,12 @@ class Coordinator:
                 if active['stop'].is_set():
                     return
                 client = self._clients.get(key)
+                if (client is not None
+                        and self._client_epochs.get(key) != self._session_epoch):
+                    # This worker owns the slot, so rebuilding its session here
+                    # is safe; resume_all never touches another thread's client.
+                    self._reset_client(key)
+                    self._client_epochs[key] = self._session_epoch
             if client is None:
                 # The active slot belongs to this worker until it settles.
                 client = self.new_client()
@@ -726,6 +884,7 @@ class Coordinator:
                     closed = self._closed
                     if not closed:
                         self._clients[key] = client
+                        self._client_epochs[key] = self._session_epoch
                 if closed:
                     self._close_client(client)
                     return
@@ -759,7 +918,10 @@ class Coordinator:
                         self._closed = True
                 finally:
                     self._active.pop(work.work_id, None)
-                    self._lanes[work.lane].finished(active['slot'])
+                    # A host-deferred item did not really use up the lane's gap:
+                    # it will be retried on the same node after the cooldown.
+                    if not active.get('deferred'):
+                        self._lanes[work.lane].finished(active['slot'])
                     if was_probing and not self._gate.probe:
                         now = self.clock()
                         for lane in self._lanes.values():
@@ -767,10 +929,52 @@ class Coordinator:
                     self._release()
                     self._wake.notify_all()
 
+    def _defer_host_failure(self, work, active, result):
+        """Put a file on a dead CDN node back in the queue instead of failing it.
+
+        A node-level fault says nothing about the file. Two deferrals are
+        allowed; a third failure marks the file failed so a permanently broken
+        link cannot loop forever. The failure latch and the lane's post-file
+        gap are left alone because no request ever completed.
+        """
+        previous = self._deferred.get(work.work_id)
+        count = previous[2] if previous else 0
+        if count >= 2:
+            self._deferred.pop(work.work_id, None)
+            return False
+        host = result.host or ''
+        remaining = 15.0
+        if host:
+            from .downloader import host_dead_remaining
+            remaining = max(remaining, host_dead_remaining(host))
+        ready_at = self.clock() + remaining
+        self._deferred[work.work_id] = (ready_at, host, count + 1)
+        self.store.update_work_item(work.work_id, state=QUEUED)
+        try:
+            # The file is not failed, only waiting for its node to recover.
+            self.store.update_file(work.album_id, work.file_id,
+                                   status='pending', last_error=None)
+        except KeyError:
+            pass
+        work.state = QUEUED
+        active['deferred'] = True
+        # A dead node must not leave the one-file probe latched forever, and the
+        # slot's pool should not keep a half-open connection to that node.
+        if self._gate.probe:
+            self._gate.failed()
+        self._reset_client((work.lane, active['slot']))
+        message = result.message or messages.describe_error('host_unavailable')
+        self._emit('deferred', work, message=f'{message}（约 {round(remaining)} 秒后重试）',
+                   seconds=round(remaining, 1), host=host, error_kind='host_unavailable')
+        return True
+
     def _settle(self, work, active, result):
         if result.outcome == INTERRUPTED and not active['cancelled']:
             self.store.update_work_item(work.work_id, state=QUEUED)
             work.state = QUEUED
+            return
+        if (result.outcome == FAILED and (result.error_kind or '') == 'host_unavailable'
+                and not active['cancelled'] and self._defer_host_failure(work, active, result)):
             return
         if result.outcome == FAILED:
             # Also cover client construction and unexpected operation errors.
@@ -782,6 +986,7 @@ class Coordinator:
                 # work item and report it, but never pause the whole queue.
                 self.store.delete_work_items([work.work_id])
                 self._items.pop(work.work_id, None)
+                self._deferred.pop(work.work_id, None)
                 kind = result.error_kind or 'not_found'
                 message = result.message or messages.describe_error(kind)
                 self._failures.append(dict(album_id=work.album_id, file_id=work.file_id,
@@ -791,6 +996,7 @@ class Coordinator:
                 return
         self.store.delete_work_items([work.work_id])
         self._items.pop(work.work_id, None)
+        self._deferred.pop(work.work_id, None)
         cancelled = active['cancelled']
         if result.outcome == OK and cancelled:
             # A cancelled link job can finish resolving before it sees the stop
@@ -800,6 +1006,13 @@ class Coordinator:
         if result.outcome == OK:
             self._gate.succeeded()
             self._consecutive = 0
+            # A success clears the same file's older failure memory, so the
+            # "recent failures" banner cannot keep claiming it failed.
+            kept = [entry for entry in self._failures
+                    if (entry['album_id'], entry['file_id']) != (work.album_id, work.file_id)]
+            if len(kept) != len(self._failures):
+                self._failures = deque(kept, maxlen=20)
+                self._maybe_clear_failures_pause()
             if work.action == LINK and not active['linked']:
                 self._emit('link', work, message='链接已生成')
             self._emit('done', work, message='下载完成' if work.action == DOWNLOAD else '链接已生成')
@@ -811,7 +1024,10 @@ class Coordinator:
                                        error_kind=kind, message=message, time=self.clock()))
             self._emit('failed', work, error_kind=kind, message=message)
             if kind == 'rate_limited':
-                until = self._gate.limited(result.retry_after)
+                # A concurrent result from before a continue belongs to the old
+                # streak and must not blow up the pause threshold.
+                until = self._gate.limited(result.retry_after,
+                                           epoch=active.get('gate_epoch'))
                 self._emit('cooldown', work, until=until, lane=work.lane,
                            message='被网站限速，暂停派发新文件，稍后自动继续')
                 if self._gate.streak >= max(1, self.config.ratelimit_pause_after):
@@ -820,7 +1036,11 @@ class Coordinator:
                 # One CDN node blackholing its files says nothing about the site
                 # or the other nodes. Report the file, skip that node quickly and
                 # keep the queue running instead of tripping the failure latch.
-                pass
+                if self._gate.probe:
+                    # A dead node must not leave the one-file probe latched
+                    # forever; it answered at the TCP level, so leave probe mode.
+                    self._gate.failed()
+                self._reset_client((work.lane, active['slot']))
             else:
                 # The site answered without throttling us, so the probe is
                 # over; rate limiting never counts towards the failure latch.
@@ -828,10 +1048,12 @@ class Coordinator:
                 if kind == 'transient':
                     # The slot's pool may hold a dead TLS/proxy connection.
                     self._reset_client((work.lane, active['slot']))
-                self._consecutive += 1
+                counted = kind != 'not_found'
+                if counted:
+                    self._consecutive += 1
                 if kind == 'challenge':
                     self._pause('challenge', message, work)
-                elif self._consecutive >= max(1, self.config.fail_pause_after):
+                elif counted and self._consecutive >= max(1, self.config.fail_pause_after):
                     self._pause('failures', f'连续 {self._consecutive} 个文件失败：{message}', work)
         if cancelled:
             self._emit('cancelled', work, message='已取消')

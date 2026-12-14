@@ -79,6 +79,12 @@ class LimiterTests(unittest.TestCase):
     def gate(self, base=120, cap=900):
         return RateLimitGate(base, self.store, cap=cap, clock=self.clock)
 
+    @staticmethod
+    def gate_state(gate):
+        """The historical gate fields; display-only additions are checked apart."""
+        snapshot = gate.snapshot()
+        return {key: snapshot[key] for key in ('cooling', 'until', 'streak', 'probe')}
+
     def lane(self, kind='video', setting=2, gate=None):
         return LaneLimiter(kind, setting, self.store, gap_min=1, gap_max=2,
                            clock=self.clock, rng=SimpleNamespace(uniform=lambda a, b: b),
@@ -118,14 +124,14 @@ class LimiterTests(unittest.TestCase):
     def test_gate_success_clears_streak_and_probe(self):
         gate = self.gate()
         gate.limited()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=220.0, streak=1, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=220.0, streak=1, probe=True))
         gate.succeeded()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=220.0, streak=0, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=220.0, streak=0, probe=True))
         self.clock.advance(120)
         # A success during the cooldown still owes the single post-cooldown probe.
-        self.assertEqual(gate.snapshot(), dict(cooling=False, until=None, streak=0, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=False, until=None, streak=0, probe=True))
         gate.succeeded()
-        self.assertEqual(gate.snapshot(), dict(cooling=False, until=None, streak=0, probe=False))
+        self.assertEqual(self.gate_state(gate), dict(cooling=False, until=None, streak=0, probe=False))
         self.assertEqual(gate.delay(), 120)
 
     def test_gate_allows_nothing_while_cooling_and_one_probe_afterwards(self):
@@ -147,12 +153,12 @@ class LimiterTests(unittest.TestCase):
         # An in-flight file finishes while the gate is cooling: the streak is
         # gone, but the single post-cooldown probe is still owed.
         gate.succeeded()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=220.0, streak=0, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=220.0, streak=0, probe=True))
         self.assertEqual(self.meta[RateLimitGate.STREAK], '0')
         self.assertEqual(self.meta[RateLimitGate.PROBE], '1')
         restored = self.gate()
         restored.load()
-        self.assertEqual(restored.snapshot(), dict(cooling=True, until=220.0, streak=0, probe=True))
+        self.assertEqual(self.gate_state(restored), dict(cooling=True, until=220.0, streak=0, probe=True))
         self.clock.advance(120)
         self.assertFalse(restored.cooling())
         # Still only one probe file, not the whole configured concurrency.
@@ -163,13 +169,13 @@ class LimiterTests(unittest.TestCase):
         self.assertEqual(self.meta[RateLimitGate.PROBE], '0')
         again = self.gate()
         again.load()
-        self.assertEqual(again.snapshot(), dict(cooling=False, until=None, streak=0, probe=False))
+        self.assertEqual(self.gate_state(again), dict(cooling=False, until=None, streak=0, probe=False))
 
     def test_old_database_without_the_probe_key_still_restores_a_probe(self):
         self.meta[RateLimitGate.DEADLINE] = '220'
         self.meta[RateLimitGate.STREAK] = '1'
         gate = self.gate().load()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=220.0, streak=1, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=220.0, streak=1, probe=True))
 
     def test_upgrade_folds_an_unexpired_lane_cooldown_into_the_shared_gate(self):
         # v3.1 stored one cooldown per lane; the newer shared gate knows only
@@ -177,7 +183,7 @@ class LimiterTests(unittest.TestCase):
         self.meta['web:lane:image:cooldown_until'] = '300'
         self.meta['web:lane:video:cooldown_until'] = '260'
         gate = self.gate().load()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=300.0, streak=0, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=300.0, streak=0, probe=True))
         self.assertFalse(gate.allows(0))
         # The merged deadline is published, so the old keys can be ignored now.
         self.assertEqual(self.meta[RateLimitGate.DEADLINE], '300.0')
@@ -188,12 +194,12 @@ class LimiterTests(unittest.TestCase):
         self.assertTrue(gate.allows(0))
         self.assertFalse(gate.allows(1))
         another = self.gate().load()
-        self.assertEqual(another.snapshot(), dict(cooling=False, until=None, streak=0, probe=True))
+        self.assertEqual(self.gate_state(another), dict(cooling=False, until=None, streak=0, probe=True))
 
     def test_expired_legacy_lane_cooldowns_are_ignored(self):
         self.meta['web:lane:image:cooldown_until'] = '90'
         gate = self.gate().load()
-        self.assertEqual(gate.snapshot(), dict(cooling=False, until=None, streak=0, probe=False))
+        self.assertEqual(self.gate_state(gate), dict(cooling=False, until=None, streak=0, probe=False))
         self.assertTrue(gate.allows(2))
 
     def test_gate_persists_deadline_and_streak_across_restarts(self):
@@ -205,7 +211,7 @@ class LimiterTests(unittest.TestCase):
         self.assertEqual(self.meta[RateLimitGate.STREAK], '2')
         restored = self.gate()
         restored.load()
-        self.assertEqual(restored.snapshot(), dict(cooling=True, until=350.0, streak=2, probe=True))
+        self.assertEqual(self.gate_state(restored), dict(cooling=True, until=350.0, streak=2, probe=True))
         self.assertFalse(restored.allows(0))
         self.clock.advance(350)
         self.assertTrue(restored.allows(0))
@@ -217,11 +223,11 @@ class LimiterTests(unittest.TestCase):
         gate = self.gate()
         for _ in range(3):
             gate.limited()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=580.0, streak=3, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=580.0, streak=3, probe=True))
         # "继续" after the fourth-in-a-row pause: the remaining 480 s are kept
         # in full (not shortened to the 120 s minimum) and only the streak goes.
         gate.reset()
-        self.assertEqual(gate.snapshot(), dict(cooling=True, until=580.0, streak=0, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=True, until=580.0, streak=0, probe=True))
         self.assertFalse(gate.allows(0))
         self.assertEqual(self.meta[RateLimitGate.STREAK], '0')
         self.assertEqual(self.meta[RateLimitGate.PROBE], '1')
@@ -237,7 +243,7 @@ class LimiterTests(unittest.TestCase):
         gate.limited()
         self.clock.advance(120)
         gate.reset()
-        self.assertEqual(gate.snapshot(), dict(cooling=False, until=None, streak=0, probe=True))
+        self.assertEqual(self.gate_state(gate), dict(cooling=False, until=None, streak=0, probe=True))
         self.assertTrue(gate.allows(0))
         self.assertFalse(gate.allows(1))
 
@@ -269,6 +275,34 @@ class LimiterTests(unittest.TestCase):
         self.assertIsNone(lane.available_slot({1}))
         self.clock.advance(2)
         self.assertEqual(lane.available_slot({1}), 0)
+
+    def test_stale_epoch_result_does_not_restart_the_streak(self):
+        gate = self.gate()
+        old_epoch = gate.epoch
+        gate.limited()
+        deadline = gate.until
+        self.clock.advance(1)
+        gate.reset()
+        self.assertGreater(gate.epoch, old_epoch)
+        self.assertEqual(gate.streak, 0)
+        # A 429 from the old round still extends the cooldown, but must not
+        # turn one limit into four and trip the automatic pause.
+        gate.limited(epoch=old_epoch)
+        self.assertEqual(gate.streak, 0)
+        self.assertTrue(gate.probe)
+        self.assertGreaterEqual(gate.until, deadline)
+        self.assertEqual(gate.snapshot()['epoch'], gate.epoch)
+
+    def test_snapshot_shows_started_at_and_pause_after(self):
+        gate = self.gate()
+        gate.set_pause_after(4)
+        self.assertIsNone(gate.snapshot()['started_at'])
+        gate.limited()
+        snapshot = gate.snapshot()
+        self.assertEqual(snapshot['started_at'], 100.0)
+        self.assertEqual(snapshot['pause_after'], 4)
+        gate.succeeded()
+        self.assertIsNone(gate.snapshot()['started_at'])
 
     def test_gate_remaining_matches_the_deadline(self):
         gate = self.gate()

@@ -73,6 +73,7 @@ class FileRecord(AlbumFile):
     local_path: Optional[str] = None
     link_url: Optional[str] = None
     link_expires: Optional[float] = None
+    last_action: Optional[str] = None  # last queued action (download/link)
     updated_at: Optional[float] = None
 
 

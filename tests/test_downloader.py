@@ -353,6 +353,42 @@ class DownloaderTests(unittest.TestCase):
         with self.assertRaises(HostUnavailable):
             downloader._skip_dead_host('dead.cdn.cr', 'album')
 
+    def test_host_health_snapshot_lists_only_live_marks_and_expires_cleanly(self):
+        downloader.clear_host_health()
+        self.addCleanup(downloader.clear_host_health)
+        downloader.note_host_stall('slow.cdn.cr', now=0.0)
+        downloader.note_host_stall('slow.cdn.cr', now=0.0)
+        downloader.note_host_stall('dead.cdn.cr', now=1.0)
+        downloader.note_host_stall('dead.cdn.cr', now=1.0)
+        snapshot = downloader.host_health_snapshot(now=1.0)
+        self.assertEqual([row['host'] for row in snapshot], ['dead.cdn.cr', 'slow.cdn.cr'])
+        self.assertEqual([row['remaining'] for row in snapshot],
+                         [downloader.HOST_DEAD_TTL, downloader.HOST_DEAD_TTL - 1])
+        self.assertTrue(all(row['dead_until'] > time.time() for row in snapshot))
+        self.assertEqual(downloader.host_health_snapshot(now=downloader.HOST_DEAD_TTL + 1), [])
+        # An expired mark counts from zero: one late timeout is not a new block.
+        self.assertFalse(downloader.note_host_stall('dead.cdn.cr', now=downloader.HOST_DEAD_TTL + 1))
+        self.assertEqual(downloader.host_dead_remaining('dead.cdn.cr',
+                                                        now=downloader.HOST_DEAD_TTL + 1), 0.0)
+
+    def test_connect_timeouts_are_not_counted_as_dead_cdn_nodes(self):
+        downloader.clear_host_health()
+        self.addCleanup(downloader.clear_host_health)
+
+        class Transport:
+            calls = 0
+
+            def get(self, url, **kwargs):
+                self.calls += 1
+                raise requests.exceptions.ConnectTimeout('connect timed out')
+
+        for _ in range(3):
+            with self.assertRaises(requests.exceptions.ConnectTimeout):
+                with downloader._body_response(Transport(), 'https://proxy.cdn.cr/f',
+                                               {}, self.config, None, None):
+                    pass
+        self.assertEqual(downloader.host_dead_remaining('proxy.cdn.cr'), 0.0)
+
     def test_redirects_gate_every_hop_and_keep_headers(self):
         from bunkrdl.limiter import RequestThrottle
         order, starts, now = [], [], [0.0]
