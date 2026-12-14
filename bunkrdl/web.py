@@ -51,6 +51,8 @@ _SLOT_WAIT = 20.0
 # 分页与搜索的合理上界：避免明显越界的参数打到数据库。
 _MAX_PAGE = 100000
 _MAX_SEARCH = 200
+# 失败原因可能带较长的节点/错误原文，但仍限制大小避免异常参数。
+_MAX_REASON = 1000
 
 # 静态前端尚未随本次安装提供时的占位页：只保证能打开，不做任何操作。
 _PAGE_FALLBACK = """<!doctype html>
@@ -234,7 +236,8 @@ def _album_error_summary(store, ident, records=None, limit=5):
     """失败原因按原因分组取前几条；reason 一律转成中文提示。"""
     getter = getattr(store, "album_error_summary", None)
     if callable(getter):
-        rows = getter(ident)
+        # 多发一些再按中文原因合并，否则不同原文归到同一提示时计数会偏小。
+        rows = getter(ident, limit=50)
     else:
         source = store.list_files(ident) if records is None else records
         counts = {}
@@ -271,8 +274,8 @@ def _album_query(params):
     sort_by = single("sort", "")
     sort_dir = single("dir", "1")
     reason = single("reason")
-    if reason is not None and len(reason) > _MAX_SEARCH:
-        raise ValueError(f"reason 最多 {_MAX_SEARCH} 个字符")
+    if reason is not None and len(reason) > _MAX_REASON:
+        raise ValueError(f"reason 最多 {_MAX_REASON} 个字符")
     if not re.fullmatch(r"[1-9][0-9]*", page) or int(page) > _MAX_PAGE:
         raise ValueError(f"page 须为 1 至 {_MAX_PAGE} 的整数")
     if not re.fullmatch(r"[1-9][0-9]*", page_size) or int(page_size) > 500:
@@ -319,6 +322,8 @@ def make_server(config, store=None, host=None, port=None):
     # 导出链接的文件名映射按 (album_id, data_version) 轻量缓存：翻页无需整册重算。
     export_names_cache = {}
     export_names_lock = threading.Lock()
+    # 每次显式失效递增；扫描/复用前记下代数，写缓存前校验没有变化。
+    export_names_generation = 0
 
     def store_data_version():
         """SQLite per-connection data_version；测试假库没有该属性时返回 None。"""
@@ -337,7 +342,9 @@ def make_server(config, store=None, host=None, port=None):
         return row[0] if row is not None else None
 
     def invalidate_export_names(ident=None):
+        nonlocal export_names_generation
         with export_names_lock:
+            export_names_generation += 1
             if ident is None:
                 export_names_cache.clear()
             else:
@@ -346,6 +353,7 @@ def make_server(config, store=None, host=None, port=None):
     def export_names(ident):
         version = store_data_version()
         with export_names_lock:
+            generation = export_names_generation
             cached = export_names_cache.get(ident)
         if cached is not None and cached[0] == version:
             return cached[1]
@@ -355,12 +363,15 @@ def make_server(config, store=None, host=None, port=None):
             names = shared.get(ident)
             if isinstance(names, dict):
                 with export_names_lock:
-                    export_names_cache[ident] = (version, names)
+                    # 另一线程可能在扫描后已让相册写入生效并失效缓存。
+                    if export_names_generation == generation:
+                        export_names_cache[ident] = (version, names)
                 return names
         # 整册扫描很慢；不持调度器锁。同进程写入由路由显式失效，外部提交靠版本号。
         names = unique_names(store.list_files(ident))
         with export_names_lock:
-            export_names_cache[ident] = (version, names)
+            if export_names_generation == generation:
+                export_names_cache[ident] = (version, names)
         return names
 
     def add_one(value):
@@ -397,13 +408,16 @@ def make_server(config, store=None, host=None, port=None):
                 diff = {"total": len(album.files),
                         "added": len(current - before), "existing": len(current & before)}
             store.set_album_hidden(album.album_id, False)
-            invalidate_export_names(album.album_id)
+            # 显式失效放在 mutate 返回之后：调度器此时已清掉 _names_by_album，
+            # 并发详情请求不会从旧缓存写回过期文件名。
             flows.album_dest(config, album, store=store)
             return {"album_id": album.album_id, "title": album.title,
                     "total": diff["total"], "new_files": diff["added"]}
 
         album = resolve()
-        return coordinator.mutate(lambda: persist(album))
+        result = coordinator.mutate(lambda: persist(album))
+        invalidate_export_names(result["album_id"])
+        return result
 
     def queued_ids(ident):
         """排队中的文件 id：优先按相册查询，接口缺失时退回整表扫描。"""
@@ -446,20 +460,32 @@ def make_server(config, store=None, host=None, port=None):
     def matching_ids(ident, spec):
         if not isinstance(spec, dict):
             raise ValueError("select_matching 须为对象")
-        unknown = set(spec) - {"filter", "q"}
+        unknown = set(spec) - {"filter", "q", "reason"}
         if unknown:
-            raise ValueError("select_matching 只支持 filter 和 q")
+            raise ValueError("select_matching 只支持 filter、q 和 reason")
         filter_by = spec.get("filter", "all")
         search = spec.get("q", "")
+        reason = spec.get("reason", "")
         if not isinstance(filter_by, str) or filter_by not in _ALBUM_FILTERS:
             raise ValueError("filter 须为 all、image、video、unfinished、failed、exported、done 或 skipped")
         if not isinstance(search, str):
             raise ValueError("q 须为字符串")
         if len(search) > _MAX_SEARCH:
             raise ValueError(f"q 最多 {_MAX_SEARCH} 个字符")
+        if not isinstance(reason, str):
+            raise ValueError("reason 须为字符串")
+        if len(reason) > _MAX_REASON:
+            raise ValueError(f"reason 最多 {_MAX_REASON} 个字符")
         if hasattr(store, "query_file_ids"):
-            return store.query_file_ids(ident, filter_by=filter_by, search=search)
-        return _fallback_ids(store.list_files(ident), filter_by, search)
+            ids = store.query_file_ids(ident, filter_by=filter_by, search=search)
+        else:
+            ids = _fallback_ids(store.list_files(ident), filter_by, search)
+        if reason and filter_by == "failed":
+            # 数据库存错误原文，界面按中文提示筛选：只在失败集合内匹配提示。
+            records = {record.file_id: record for record in store.list_files(ident)}
+            ids = [i for i in ids
+                   if i in records and _file_error(records[i].last_error) == reason]
+        return ids
 
     def resolve_target_ids(body, ident, *, allow_empty=False, require_path=False):
         """统一解析 file_ids / select_matching 目标；两者互斥。"""
@@ -498,6 +524,17 @@ def make_server(config, store=None, host=None, port=None):
 
     def settings_payload():
         data = {key: getattr(config, key) for key in sorted(EDITABLE_CONFIG_KEYS)}
+        # 顶栏的并发快捷选择是运行态真相：设置抽屉只提交用户改过的项，
+        # 未提交的通道不能被 config 里的旧值悄悄改回去。
+        try:
+            lanes = coordinator.snapshot().get("lanes") or {}
+        except Exception:
+            lanes = {}
+        for lane in ("image", "video"):
+            lane_data = lanes.get(lane) if isinstance(lanes, dict) else None
+            setting = lane_data.get("setting") if isinstance(lane_data, dict) else None
+            if isinstance(setting, int) and not isinstance(setting, bool):
+                data[f"{lane}_concurrency"] = setting
         data["config_path"] = str(config_path())
         data["state_db"] = str(config.state_db)
         # 前端据此区分“已覆盖的设置”和“默认值”。
@@ -581,7 +618,7 @@ def make_server(config, store=None, host=None, port=None):
             prune(ident, list(ids))
 
     def host_health_snapshot():
-        return coordinator.snapshot().get("host_health") or {}
+        return coordinator.snapshot().get("host_health") or []
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -744,7 +781,12 @@ def make_server(config, store=None, host=None, port=None):
                 elif path == "/api/queue":
                     server.touch_activity()
                     items = queue_items()
-                    self.send_data(200, {"items": items, "total": len(items)})
+                    snap = coordinator.snapshot()
+                    try:
+                        total = max(len(items), int((snap or {}).get("queued") or 0))
+                    except (AttributeError, TypeError, ValueError):
+                        total = len(items)
+                    self.send_data(200, {"items": items, "total": total})
                 else:
                     server.touch_activity()
                     match = re.fullmatch(r"/api/albums/([A-Za-z0-9_-]+)", path)
@@ -1044,10 +1086,13 @@ def make_server(config, store=None, host=None, port=None):
                     current = {file.file_id for file in fresh.files}
                     diff = {"total": len(fresh.files),
                             "added": len(current - before), "existing": len(current & before)}
-                invalidate_export_names(ident)
                 return {"album_id": ident, "title": fresh.title, "total": diff["total"],
                         "added": diff["added"], "existing": diff["existing"]}
-            self.send_data(200, coordinator.mutate(persist))
+            result = coordinator.mutate(persist)
+            # 失效放在 mutate 返回之后，避免并发详情请求从调度器尚未
+            # 清空的 _names_by_album 写回过期文件名。
+            invalidate_export_names(ident)
+            self.send_data(200, result)
 
         def save_settings_route(self, body):
             # 前端提 {settings: {...}}，旧调用方直接提扁平 dict，两种都接受。
@@ -1068,7 +1113,9 @@ def make_server(config, store=None, host=None, port=None):
                 for lane in ("image", "video"):
                     key = f"{lane}_concurrency"
                     previous[key] = lanes[lane]["setting"]
-                    if key in payload or getattr(config, key) != values[key]:
+                    # 只有用户提交了该通道才改它；未提交的通道以运行态为准（
+                    # 顶栏快捷选择），不能因配置文件里的旧值被改回去。
+                    if key in payload:
                         concurrency[lane] = values[key]
                 # 先持久化：写 TOML 失败时运行期配置完全不变，无需回滚。
                 save_config_overrides(payload, path)
@@ -1081,7 +1128,8 @@ def make_server(config, store=None, host=None, port=None):
                 else:
                     for lane, value in concurrency.items():
                         coordinator.set_concurrency(lane, value)
-                for key, value in values.items():
+                # 用 effective 而不是旧 values，避免把未提交的顶栏并发改回旧值。
+                for key, value in effective.items():
                     setattr(config, key, value)
                 return {"settings": settings_payload(), "message": "已保存设置"}
 
@@ -1097,7 +1145,7 @@ def make_server(config, store=None, host=None, port=None):
             clearer = getattr(coordinator, "clear_host_health", None)
             if callable(clearer):
                 result = clearer(host)
-                health = result if isinstance(result, dict) else host_health_snapshot()
+                health = result if isinstance(result, list) else host_health_snapshot()
             else:
                 from .downloader import clear_host_health
                 clear_host_health(host)
@@ -1113,16 +1161,22 @@ def make_server(config, store=None, host=None, port=None):
                 raise ValueError("album_id 须为非空字符串")
             if not cancel_all and album_id is None:
                 raise ValueError("请指定 all 或 album_id")
-            work = queued_work()
             if album_id is not None:
                 album_id = album_id.strip()
-                work = [item for item in work if item.album_id == album_id]
-            groups = {}
-            for item in work:
-                groups.setdefault(item.album_id, []).append(item.file_id)
-            cancelled = 0
-            for ident, ids in groups.items():
-                cancelled += coordinator.cancel_queued(ident, ids)
+            canceller = getattr(coordinator, "cancel_all_queued", None)
+            if callable(canceller):
+                # 在调度器锁内重新筛选，避免先取列表再取消时撞上刚开始的文件。
+                cancelled = canceller(None if cancel_all else album_id)
+            else:
+                work = queued_work()
+                if album_id is not None:
+                    work = [item for item in work if item.album_id == album_id]
+                groups = {}
+                for item in work:
+                    groups.setdefault(item.album_id, []).append(item.file_id)
+                cancelled = 0
+                for ident, ids in groups.items():
+                    cancelled += coordinator.cancel_queued(ident, ids)
             message = (f"已取消 {cancelled} 个排队中的文件" if cancelled
                        else "当前没有排队中的文件")
             self.send_data(200, {"cancelled": cancelled, "message": message})

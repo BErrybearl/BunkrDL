@@ -20,6 +20,8 @@ from .worktypes import (ACTIONS, DOWNLOAD, FAILED, INTERRUPTED, LINK, OK, QUEUED
 
 PAUSE_KEY = 'web:pause_state'
 RATE_LIMIT_PAUSE = '被网站连续限速，已暂停。建议降低并发或等一会儿再继续'
+# 节点无明确健康标记时的最短延后；超过它说明确实按节点死亡时间延后。
+HOST_DEFER_FALLBACK = 15.0
 
 
 class _StoreClosed(Exception):
@@ -378,6 +380,37 @@ class Coordinator:
             finally:
                 self._release()
 
+    def cancel_all_queued(self, album_id=None):
+        """Cancel every not-yet-started item atomically (optionally one album).
+
+        Dispatch flips a work item to RUNNING and registers it in _active while
+        holding _wake, so filtering here cannot catch a file that has just
+        started. The web endpoint calls this instead of collecting ids earlier
+        and then racing the scheduler into a 409.
+        """
+        if album_id is not None and (not isinstance(album_id, str) or not album_id):
+            raise ValueError('album_id 须为非空字符串')
+        with self._wake:
+            self._ensure_open()
+            if not self._initialized:
+                self._initialize()
+            targets = [w for w in self._items.values()
+                       if w.state == QUEUED and w.work_id not in self._active
+                       and (album_id is None or w.album_id == album_id)]
+            if not targets:
+                return 0
+            self._own()
+            try:
+                self.store.delete_work_items([w.work_id for w in targets])
+                for work in targets:
+                    self._items.pop(work.work_id, None)
+                    self._deferred.pop(work.work_id, None)
+                    self._emit('cancelled', work, message='已取消排队')
+                self._wake.notify_all()
+                return len(targets)
+            finally:
+                self._release()
+
     def cancel_album(self, album_id):
         with self._wake:
             self._ensure_open()
@@ -539,7 +572,9 @@ class Coordinator:
         """Dismiss a scheduler-caused pause; a user pause stays in force."""
         with self._wake:
             self._ensure_open()
-            if self._paused and self._pause_kind != 'user':
+            if (self._paused and self._pause_kind in ('failures', 'challenge', 'ratelimit')
+                    and not self._active
+                    and not any(w.state == QUEUED for w in self._items.values())):
                 return self.resume_all()
             return self.snapshot()
 
@@ -606,7 +641,14 @@ class Coordinator:
     def set_concurrency(self, lane, value):
         if lane not in self._lanes:
             raise ValueError('通道须为 image 或 video')
-        self.mutate(lambda: self._lanes[lane].set_concurrency(value))
+        value = self._lanes[lane].validate(value)
+
+        def apply():
+            self._lanes[lane].set_concurrency(value)
+            # Keep config in sync, otherwise a later settings save would submit
+            # the stale value and quietly roll the top-bar change back.
+            setattr(self.config, f'{lane}_concurrency', value)
+        self.mutate(apply)
         with self._wake:
             self._wake.notify_all()
             return self.snapshot()
@@ -628,6 +670,7 @@ class Coordinator:
                 self.config.fail_pause_after = config.fail_pause_after
                 for lane, value in settings.items():
                     self._lanes[lane].set_concurrency(value, persist=False)
+                    setattr(self.config, f'{lane}_concurrency', value)
                 self._wake.notify_all()
                 return self.snapshot()
             finally:
@@ -738,14 +781,36 @@ class Coordinator:
             deadlines.append(now + remaining)
         for lane in self._lanes.values():
             deadlines.extend(ready for ready in lane.ready_at if ready > now)
-        for work_id, entry in self._deferred.items():
-            if entry[0] > now and work_id in self._items:
-                deadlines.append(entry[0])
+        for work_id, entry in list(self._deferred.items()):
+            if work_id not in self._items:
+                continue
+            if self._defer_ready(work_id, entry, now):
+                continue
+            deadlines.append(entry[0])
         if deadlines:
             return max(0.0, min(deadlines) - now)
         if not self._items or not self._initialized:
             return 1.0
         return None
+
+    def _defer_ready(self, work_id, entry, now):
+        """True once a deferred item may run, including after its host recovers.
+
+        A node that answered again has its dead mark cleared (clear_host_health)
+        but the original long deadline would leave its files waiting for the
+        full TTL. Drop the deferral as soon as that mark is gone.
+        """
+        if entry[0] <= now:
+            return True
+        ready_at, host, count = entry
+        # 只有按死亡节点时间延后的项才可能被提前唤醒；固定 15 秒的兜底
+        # 延后不依赖节点健康表，不能因此缩短。
+        if host and ready_at - now > HOST_DEFER_FALLBACK:
+            from .downloader import host_dead_remaining
+            if host_dead_remaining(host) <= 0:
+                self._deferred.pop(work_id, None)
+                return True
+        return False
 
     def _ready_groups(self, now):
         """Ready queued work grouped by lane and album, FIFO inside each album."""
@@ -754,7 +819,7 @@ class Coordinator:
             if work.state != QUEUED:
                 continue
             entry = self._deferred.get(work.work_id)
-            if entry is not None and entry[0] > now:
+            if entry is not None and not self._defer_ready(work.work_id, entry, now):
                 continue
             groups.setdefault(work.lane, {}).setdefault(work.album_id, []).append(work)
         return groups
@@ -943,10 +1008,8 @@ class Coordinator:
             self._deferred.pop(work.work_id, None)
             return False
         host = result.host or ''
-        remaining = 15.0
-        if host:
-            from .downloader import host_dead_remaining
-            remaining = max(remaining, host_dead_remaining(host))
+        from .downloader import host_dead_remaining
+        remaining = max(HOST_DEFER_FALLBACK, host_dead_remaining(host) if host else 0.0)
         ready_at = self.clock() + remaining
         self._deferred[work.work_id] = (ready_at, host, count + 1)
         self.store.update_work_item(work.work_id, state=QUEUED)

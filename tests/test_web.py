@@ -295,6 +295,31 @@ class WebTests(unittest.TestCase):
                      {'album_id': ''}, {'album_id': 1}, {'all': 'yes'}):
             self.assertEqual(self.request('/api/queue/cancel', body)[0], 400)
 
+    def test_queue_cancel_prefers_the_atomic_coordinator_helper(self):
+        self.q.cancel_all_queued = Mock(return_value=2)
+        status, data = self.request('/api/queue/cancel', {'all': True})
+        self.assertEqual((status, data['cancelled']), (200, 2))
+        self.q.cancel_all_queued.assert_called_once_with(None)
+        self.q.cancel_queued.assert_not_called()
+        self.q.cancel_all_queued.reset_mock()
+        status, data = self.request('/api/queue/cancel', {'album_id': ' abc '})
+        self.assertEqual((status, data['cancelled']), (200, 2))
+        self.q.cancel_all_queued.assert_called_once_with('abc')
+        self.q.cancel_all_queued.return_value = 0
+        data = self.request('/api/queue/cancel', {'all': True})[1]
+        self.assertEqual(data['cancelled'], 0)
+        self.assertIn('没有排队中', data['message'])
+
+    def test_queue_total_is_not_truncated_by_the_page_limit(self):
+        self.q.list_queue = Mock(return_value=[
+            {'work_id': 9, 'album_id': 'abc', 'file_id': '1', 'action': 'link',
+             'state': 'queued', 'name': '队列里的名字', 'album_title': '队列相册'}])
+        self.q.data['queued'] = 250
+        status, data = self.request('/api/queue')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['total'], 250)
+        self.assertEqual(len(data['items']), 1)
+
     def test_dismiss_pause_prefers_coordinator_then_falls_back(self):
         self.q.data.update(paused=True, pause_kind='failures', queued=0)
         status, data = self.request('/api/queue/dismiss-pause', {})
@@ -319,10 +344,14 @@ class WebTests(unittest.TestCase):
             data = self.request('/api/hosts/clear', {'host': ' cdn.example '})[1]
             clear.assert_called_once_with('cdn.example')
         self.assertEqual(data['host_health'], {'cdn.example': {'dead': True}})
-        self.q.clear_host_health = Mock(return_value={'cdn.example': {'ok': True}})
+        self.q.clear_host_health = Mock(return_value=[{'host': 'cdn.example', 'remaining': 0}])
         data = self.request('/api/hosts/clear', {'host': 'cdn.example'})[1]
         self.q.clear_host_health.assert_called_once_with('cdn.example')
-        self.assertEqual(data['host_health'], {'cdn.example': {'ok': True}})
+        self.assertEqual(data['host_health'], [{'host': 'cdn.example', 'remaining': 0}])
+        # An empty list from the coordinator must stay an empty list, not {}.
+        self.q.clear_host_health = Mock(return_value=[])
+        data = self.request('/api/hosts/clear', {'host': 'cdn.example'})[1]
+        self.assertEqual(data['host_health'], [])
         self.assertEqual(self.request('/api/hosts/clear', {'host': 3})[0], 400)
 
     def test_successful_file_changes_prune_old_failures(self):
@@ -952,6 +981,28 @@ class WebTests(unittest.TestCase):
         self.assertIn('排队', data['error'])
         self.client.session.close.assert_called_once()
 
+    def test_settings_prefers_runtime_lane_setting(self):
+        self.q.data['lanes']['image']['setting'] = 5
+        status, data = self.request('/api/settings')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['image_concurrency'], 5)
+        self.assertEqual(data['defaults']['image_concurrency'], 2)
+
+    def test_settings_saving_an_unrelated_item_keeps_top_bar_concurrency(self):
+        # The top bar changed image concurrency to 5 at runtime; config is synced
+        # and the saved TOML still has the old value.
+        self.q.data['lanes']['image']['setting'] = 5
+        self.config.image_concurrency = 5
+        config_file = Path(self.tmp.name) / 'runtime.toml'
+        with patch('bunkrdl.web.config_path', return_value=config_file):
+            status, data = self.request('/api/settings',
+                                        {'settings': {'web_cooldown': 90}})
+        self.assertEqual(status, 200)
+        self.assertEqual(data['settings']['image_concurrency'], 5)
+        self.assertEqual(self.config.image_concurrency, 5)
+        self.assertNotIn(('concurrency', 'image', 2),
+                         [call for call in self.q.calls if call[0] == 'concurrency'])
+
     def test_settings_can_be_read_and_saved(self):
         status, data = self.request('/api/settings')
         self.assertEqual(status, 200)
@@ -1213,6 +1264,13 @@ class PagedAlbumApiTests(unittest.TestCase):
         self.assertEqual(self.album('?q=' + quote('示例'))['kind_counts'],
                          {'image': 8, 'video': 4})
 
+    def test_error_summary_merges_more_than_five_raw_reasons(self):
+        for index in range(6):
+            self.store.update_file('abc', f'f0{index}', status='failed',
+                                   last_error=f'HTTP 503 endpoint {index}')
+        summary = {row['reason']: row['count'] for row in self.album()['error_summary']}
+        self.assertEqual(summary['服务器繁忙（503）'], 6)
+
     def test_filters_and_search_are_applied_server_side(self):
         data = self.album('?filter=video')
         self.assertEqual((data['total_filtered'], data['total']), (4, 12))
@@ -1298,6 +1356,51 @@ class PagedAlbumApiTests(unittest.TestCase):
             unique.assert_not_called()
         self.assertEqual([f['file_id'] for f in data['files'] if f['download_url']], ['f11'])
         self.assertIs(self.export.download_url.call_args.args[2], names)
+
+    def test_export_names_does_not_cache_a_scan_racing_an_invalidation(self):
+        files = [AlbumFile(record.file_id, record.name, record.slug, record.page_url,
+                           size=record.size, kind=record.kind)
+                 for record in self.store.list_files('abc')]
+        self.client.get_album.return_value = Album(
+            'abc', '分页相册', 'https://bunkr.cr/a/abc', files)
+        # FakeCoordinator.ensure_album_idle reads this fake attribute.
+        self.store.work = []
+        names = {record.file_id: record.name for record in files}
+        calls = []
+
+        def scan(records):
+            calls.append(1)
+            if len(calls) == 1:
+                # Same-process refresh: invalidates the cache without changing
+                # this connection's PRAGMA data_version.
+                status, _ = self.request('/api/albums/abc/refresh', {})
+                self.assertEqual(status, 200)
+            return names
+
+        with patch('bunkrdl.web.unique_names', side_effect=scan):
+            self.album('?page=3&page_size=5')
+            self.album('?page=3&page_size=5')
+        self.assertEqual(len(calls), 2, '失效后不得把并发扫描的旧文件名写回缓存')
+
+    def test_failed_reason_query_accepts_long_error_text(self):
+        reason = 'x' * 1000
+        status, data = self.request('/api/albums/abc?filter=failed&reason=' + quote(reason))
+        self.assertEqual(status, 200)
+        self.assertEqual(data['files'], [])
+        status, data = self.request('/api/albums/abc?filter=failed&reason=' + quote(reason + 'x'))
+        self.assertEqual(status, 400)
+        self.assertIn('reason', data['error'])
+
+    def test_select_matching_failed_reason_filters_by_translated_text(self):
+        self.store.update_file('abc', 'f02', status='failed', last_error='连接超时')
+        self.store.update_file('abc', 'f05', status='failed', last_error='HTTP 503')
+        status, data = self.request(
+            '/api/albums/abc/skip',
+            {'select_matching': {'filter': 'failed', 'reason': '连接超时'}})
+        self.assertEqual((status, data['updated']), (200, 2))
+        statuses = {record.file_id: record.status for record in self.store.list_files('abc')}
+        self.assertEqual((statuses['f01'], statuses['f02']), ('skipped', 'skipped'))
+        self.assertEqual(statuses['f05'], 'failed')
 
     def test_select_matching_skip_covers_every_page_and_skips_busy_files(self):
         self.store.add_work_items([('abc', 'f00', 'download', 'image'),
@@ -1426,6 +1529,23 @@ class RealCoordinatorWebTests(unittest.TestCase):
                 return snapshot
             time.sleep(.01)
         self.fail(self.q.snapshot())
+
+    def test_dismiss_pause_endpoint_keeps_queued_work_paused(self):
+        self.store.upsert_album(Album('abc', '相册', 'https://bunkr.cr/a/abc',
+                                      [AlbumFile('1', '一.jpg', 's1', '/f/s1', size=10, kind='image')]))
+        self.assertEqual(self.request('/api/queue/pause', {})[0], 200)
+        self.assertEqual(self.request('/api/albums/abc/enqueue',
+                                      {'file_ids': ['1'], 'action': 'download'})[0], 200)
+        with self.q._wake:
+            self.q._paused, self.q._pause_kind = True, 'failures'
+            self.q._pause_reason = '连续失败'
+        status, data = self.request('/api/queue/dismiss-pause', {})
+        self.assertEqual(status, 200)
+        self.assertTrue(data['state']['paused'])
+        self.assertEqual(self.q.snapshot()['queued'], 1)
+        self.q.cancel_album('abc')
+        data = self.request('/api/queue/dismiss-pause', {})[1]
+        self.assertFalse(data['state']['paused'])
 
     def test_add_challenge_pauses_real_scheduler(self):
         self.store.upsert_album(Album('abc', '相册', 'https://bunkr.cr/a/abc',
