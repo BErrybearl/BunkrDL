@@ -806,6 +806,82 @@ class CoordinatorTests(unittest.TestCase):
         self.ops.finish_all()
         self.idle()
 
+    def test_cancel_all_queued_is_atomic_and_skips_running_items(self):
+        self.add(('1', '2'))
+        self.add(('3',), album='b')
+        self.q.set_concurrency('image', 1)
+        self.begin(('1', '2'))
+        self.q.enqueue('b', ['3'], 'download')
+        self.ops.wait_calls(1)
+        # The running file is not cancelled and its slot keeps working.
+        self.assertEqual(self.q.cancel_all_queued('a'), 1)
+        self.assertEqual(self.q.snapshot()['queued_by_album'], {'b': 1})
+        self.assertEqual(self.q.cancel_all_queued('b'), 1)
+        self.assertEqual(self.q.snapshot()['queued'], 0)
+        self.assertEqual(self.q.snapshot()['active'][0]['file_id'], '1')
+        self.assertFalse(self.ops.calls[0][3].stop_event.is_set())
+        self.ops.finish('a', '1')
+        self.idle()
+
+    def test_cancel_all_queued_validates_album_id(self):
+        with self.assertRaises(ValueError):
+            self.q.cancel_all_queued('')
+        with self.assertRaises(ValueError):
+            self.q.cancel_all_queued(3)
+
+    def test_dismiss_auto_pause_requires_an_empty_queue(self):
+        self.add(('1',))
+        self.q.start()
+        self.q.pause_all()
+        self.q.enqueue('a', ['1'], 'download')
+        with self.q._wake:
+            self.q._paused, self.q._pause_kind = True, 'failures'
+            self.q._pause_reason = '连续失败'
+        # A queued item must not be silently resumed by dismissing the banner.
+        self.assertTrue(self.q.dismiss_auto_pause()['paused'])
+        self.q.cancel_album('a')
+        for kind in ('failures', 'challenge', 'ratelimit'):
+            with self.q._wake:
+                self.q._paused, self.q._pause_kind = True, kind
+                self.q._pause_reason = kind
+            self.assertFalse(self.q.dismiss_auto_pause()['paused'])
+        # A user pause or a post-restart notice is not an auto pause.
+        for kind in ('user', 'restart'):
+            with self.q._wake:
+                self.q._paused, self.q._pause_kind = True, kind
+                self.q._pause_reason = kind
+            self.assertTrue(self.q.dismiss_auto_pause()['paused'])
+
+    def test_concurrency_changes_are_kept_in_config(self):
+        snapshot = self.q.set_concurrency('image', 3)
+        self.assertEqual(self.config.image_concurrency, 3)
+        self.assertEqual(snapshot['lanes']['image']['setting'], 3)
+        with self.assertRaises(ValueError):
+            self.q.set_concurrency('image', 0)
+        self.assertEqual(self.config.image_concurrency, 3)
+        self.q.apply_runtime_config(replace(self.config, image_concurrency=4,
+                                            video_concurrency=1))
+        self.assertEqual((self.config.image_concurrency,
+                          self.config.video_concurrency), (4, 1))
+
+    def test_deferred_file_wakes_once_its_dead_host_recovers(self):
+        self.add(('1',))
+        self.begin(('1',))
+        self.ops.wait_calls(1)
+        with patch('bunkrdl.downloader.host_dead_remaining', return_value=300.0):
+            self.ops.finish('a', '1', ItemResult(FAILED, 'host_unavailable',
+                                                 'CDN 节点无响应', host='dead.cdn.cr'))
+            self.wait(lambda: self.q.snapshot()['deferred'] == 1)
+        # The node answered again (clear_host_health): do not wait out 300 s.
+        with patch('bunkrdl.downloader.host_dead_remaining', return_value=0.0):
+            with self.q._wake:
+                self.q._wake.notify_all()
+            self.ops.wait_calls(2)
+        self.assertEqual(self.ops.calls[-1][1], '1')
+        self.assertEqual(self.q.snapshot()['deferred'], 0)
+        self.ops.finish('a', '1')
+        self.idle()
+
     def test_cancel_queued_validates_album_ownership_under_lock(self):
         self.add(('1',))
         self.add(('x',), album='b')

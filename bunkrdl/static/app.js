@@ -632,7 +632,7 @@
     // 只有可被忽略的横幅才显示“忽略”：失败提示、临时失败、队列为空的自动暂停。
     const canDismiss = !banner.hidden && (
       (!persistent && (showFailures || transient))
-      || (persistent && isAutoPause(snap) && !active.length)
+      || (persistent && isAutoPause(snap) && !active.length && !snap.queued)
     );
     $('banner-dismiss').hidden = !canDismiss;
     banner.className = 'banner' + (persistent ? (isAutoPause(snap) ? ' banner-auto' : ' banner-manual') : ' banner-failure');
@@ -653,7 +653,7 @@
   // 忽略横幅：自动暂停提示交给后端消掉；失败数量未变时只在本地隐藏。
   async function dismissBanner() {
     const snap = state.snapshot;
-    if (snap && snap.paused && isAutoPause(snap) && !(snap.active || []).length) {
+    if (snap && snap.paused && isAutoPause(snap) && !(snap.active || []).length && !snap.queued) {
       const data = await api('queue/dismiss-pause', {});
       notify((data && data.message) || '已忽略自动暂停提示');
       markDirty();
@@ -1331,7 +1331,10 @@
 
   function scopeBody() {
     if (state.selectAllMatching) {
-      return { select_matching: { filter: state.filter, q: state.q } };
+      const matching = { filter: state.filter, q: state.q };
+      // 失败原因筛选也属于“当前筛选”，否则跨页全选会作用于其他原因的失败文件。
+      if (state.reasonFilter) matching.reason = state.reasonFilter;
+      return { select_matching: matching };
     }
     return { file_ids: [...state.chosen] };
   }
@@ -1562,6 +1565,7 @@
     state.folderTouched = false;
     notify('检查完成：' + text + '；已切到“失败”筛选，可直接勾选补下');
     state.filter = 'failed';
+    state.reasonFilter = '';
     state.page = 1;
     state.chipKey = '';
     clearSelection();
@@ -1675,13 +1679,15 @@
   const DEFAULT_FAIL_PAUSE_AFTER = 3;
 
   function fillSettings(data) {
+    const defaults = data.defaults || {};
     for (const key of Object.keys(SETTINGS_FIELDS)) {
       const node = $(SETTINGS_FIELDS[key]);
       if (!node) continue;
       let value = data[key];
-      // 旧版后端未返回该字段时回落到默认值，避免输入框空着被误清空。
+      // 旧版后端未返回该字段时，优先用后端默认值，最后才回落到本地默认 3。
       if (key === 'fail_pause_after' && (value === undefined || value === null || value === '')) {
-        value = DEFAULT_FAIL_PAUSE_AFTER;
+        value = defaults.fail_pause_after;
+        if (value === undefined || value === null || value === '') value = DEFAULT_FAIL_PAUSE_AFTER;
       }
       node.value = Array.isArray(value) ? value.join('\n') : value === undefined || value === null ? '' : String(value);
     }
@@ -1836,7 +1842,12 @@
       const data = await api('queue');
       const rows = queueRows(data);
       renderQueueItems(rows);
-      if (status) status.textContent = '共 ' + rows.length + ' 个文件排队中';
+      if (status) {
+        const total = Number(data && data.total);
+        const count = Number.isFinite(total) ? Math.max(rows.length, total) : rows.length;
+        status.textContent = '共 ' + count + ' 个文件排队中'
+          + (rows.length < count ? '（仅显示前 200 条）' : '');
+      }
     } catch (error) {
       if (status) {
         status.textContent = '读取队列失败：' + errorText(error);
@@ -2153,6 +2164,7 @@
     openAlbum: openAlbum,
     loadAlbum: loadAlbum,
     refreshAlbum: refreshAlbum,
+    runCheck: runCheck,
     setFilter: setFilter,
     setSort: setSort,
     setPage: setPage,

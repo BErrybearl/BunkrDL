@@ -438,6 +438,13 @@ await UI.setFilter('failed');
 assert.equal(S.page, 1, '切换筛选回到第 1 页');
 assert.equal(S.chosen.size, 0, '切换筛选清空选择');
 assert.equal(S.selectAllMatching, false);
+
+// 失败原因也属于“当前筛选”，跨页全选时必须一并提交。
+S.selectAllMatching = true;
+S.reasonFilter = '连接超时';
+assert.deepEqual(UI.scopeBody(), {
+  select_matching: { filter: 'failed', q: '', reason: '连接超时' }
+});
 """)
 
     def test_设置抽屉回填与保存(self):
@@ -815,6 +822,9 @@ for (const bad of ['0', '21', '2.5', 'abc']) {
 field.value = '';
 assert.equal(UI.collectSettings().fail_pause_after, undefined, '留空表示沿用当前设置');
 
+// 后端默认值优先于本地默认。
+UI.fillSettings({ defaults: { fail_pause_after: 4 } });
+assert.equal(field.value, '4', '应优先使用后端默认值');
 // 旧版后端未返回该字段时回落到默认 3。
 UI.fillSettings({});
 assert.equal(field.value, '3');
@@ -1016,16 +1026,26 @@ assert.equal(banner.hidden, false, '失败数变化后重新提示');
 assert.ok(document.getElementById('banner-text').textContent.includes('有 5 个文件失败'));
 
 let dismissed = false;
+let queued = 0;
 route((path, body) => {
   if (path === '/api/queue/dismiss-pause') { dismissed = true; return { message: '已忽略自动暂停' }; }
   return statePayload({ next: 5, albums: albums(0), snapshot: {
-    paused: true, pause_kind: 'failures', pause_reason: '连续失败，已暂停', active: []
+    paused: true, pause_kind: 'failures', pause_reason: '连续失败，已暂停', active: [], queued
   } });
 });
 await UI.refresh();
 document.getElementById('banner-dismiss').click();
 await sleep(30);
 assert.equal(dismissed, true, '队列为空的自动暂停应调用 dismiss-pause');
+
+// 还有排队中的任务时，自动暂停不能被“忽略”掉。
+queued = 1;
+dismissed = false;
+await UI.refresh();
+assert.equal(document.getElementById('banner-dismiss').hidden, true, '有排队时隐藏忽略按钮');
+document.getElementById('banner-dismiss').click();
+await sleep(30);
+assert.equal(dismissed, false, '有排队时不得调用 dismiss-pause');
 """)
 
     def test_重试失败在暂停时提示继续(self):
@@ -1193,7 +1213,7 @@ UI.bindEvents();
 let cancelled = null;
 route((path, body) => {
   if (path === '/api/queue') {
-    return { items: [{ album_id: 'abc', file_id: 'f1', name: 'a.jpg', lane: 'image', album_title: '测试相册' }] };
+    return { items: [{ album_id: 'abc', file_id: 'f1', name: 'a.jpg', lane: 'image', album_title: '测试相册' }], total: 250 };
   }
   if (path === '/api/albums/abc/cancel-queue') { cancelled = body; return { message: '已取消 1 个排队中的文件' }; }
   return statePayload({ next: 2 });
@@ -1203,6 +1223,9 @@ assert.equal(document.getElementById('queue-drawer').hidden, false);
 const rows = document.getElementById('queue-list').children;
 assert.equal(rows.length, 1);
 assert.ok(rows[0].textContent.includes('a.jpg'), rows[0].textContent);
+const queueStatus = document.getElementById('queue-status').textContent;
+assert.ok(queueStatus.includes('250'), queueStatus);
+assert.ok(queueStatus.includes('仅显示前 200 条'), queueStatus);
 
 rows[0].children[2].click();
 await sleep(40);
@@ -1242,6 +1265,29 @@ await sleep(40);
 assert.equal(S.reasonFilter, '', '再次点击应取消原因筛选');
 const cleared = decodeURIComponent(paths[paths.length - 1]);
 assert.ok(!cleared.includes('reason='), cleared);
+""")
+
+    def test_运行检查后清空原因筛选(self):
+        run_checks(r"""
+UI.bindEvents();
+let checked = null;
+route((path, body) => {
+  if (path === '/api/albums/abc/check') {
+    checked = body;
+    return { completed: [], missing: [], mismatched: [], unverified: [] };
+  }
+  return detailResponder({ total: 3 })(path);
+});
+await UI.openAlbum('abc');
+S.filter = 'failed';
+S.reasonFilter = '连接超时';
+S.page = 2;
+document.getElementById('folder-input').value = 'D:/外部下载';
+await UI.runCheck();
+assert.deepEqual(checked, { folder: 'D:/外部下载' });
+assert.equal(S.reasonFilter, '', '检查后应回到全部失败文件');
+assert.equal(S.filter, 'failed');
+assert.equal(S.page, 1);
 """)
 
     def test_设置错误显示在抽屉内状态行(self):
