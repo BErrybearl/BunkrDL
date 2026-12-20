@@ -1,6 +1,6 @@
 # BunkrDL — Bunkr 相册下载工具
 
-批量下载 Bunkr 相册：本工具直接下载，或者取得下载链接交给迅雷、IDM 等工具。设计见 [DESIGN.md](DESIGN.md)，状态与已知限制见 [STATUS.md](STATUS.md)，许可证 MIT（[LICENSE](LICENSE)）。
+批量下载 Bunkr 相册：本工具直接下载，或者取得下载链接交给迅雷、IDM 等工具。设计见 [DESIGN.md](DESIGN.md)，状态与已知限制见 [STATUS.md](STATUS.md)，许可证 MITNC-1.0（[LICENSE](LICENSE)，MIT + NO CLAUDE License，源码可用）。
 
 > 本工具不绕过人机验证，也不做代理池轮换；请遵守 Bunkr 的服务条款和所在地法律，只下载你有权获取的内容。
 
