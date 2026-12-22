@@ -21,7 +21,7 @@ from .guard import Pacer, quick_delay
 from .limiter import parse_retry_after
 from .messages import (BODY_BREAK_TYPES, describe_error, error_context, error_detail,
                        error_kind)
-from .names import unique_names, _numbered
+from .names import OWNED_SUFFIX_UNITS, fit_component, unique_names, _numbered
 from .requestlog import STAGE_BODY, log_request, tag_error
 from .resolver import _TRANSIENT_STATUSES, check_challenge
 from .models import (BunkrError, ChallengeRequired, HostUnavailable, Maintenance, QueueResult,
@@ -164,8 +164,9 @@ def _target(store, record, dest_dir, names=None):
     root = Path(dest_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     if names is None:
-        names = unique_names(store.list_files(record.album_id))
-    base = names[record.file_id]
+        names = unique_names(store.list_files(record.album_id), parent=root,
+                             reserve=OWNED_SUFFIX_UNITS)
+    base = fit_component(names[record.file_id], root, reserve=OWNED_SUFFIX_UNITS)
     owner = (record.album_id, record.file_id)
     claim_lookup = getattr(store, 'is_local_path_claimed', None)
     if callable(claim_lookup):
@@ -200,7 +201,7 @@ def _target(store, record, dest_dir, names=None):
             if candidate.name.casefold() not in reserved:
                 return candidate
         number += 1
-        candidate = root / _numbered(base, number)
+        candidate = root / _numbered(base, number, parent=root, reserve=OWNED_SUFFIX_UNITS)
 
 
 def _partial_paths(target, record):
@@ -631,7 +632,7 @@ def run_queue(client, store, album_id, dest_dir, config, kinds=None,
     all_records = store.list_files(album_id)
     # Whole-album names are stable for every file this queue touches; computing
     # them once removes one album scan per file from _target().
-    names = unique_names(all_records)
+    names = unique_names(all_records, parent=dest_dir, reserve=OWNED_SUFFIX_UNITS)
     if kinds is not None:
         kinds = (kinds,) if isinstance(kinds, str) else tuple(kinds)
     records = [r for r in all_records

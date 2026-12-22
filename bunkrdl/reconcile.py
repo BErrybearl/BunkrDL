@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-from .names import _numbered, unique_names
+from .names import OWNED_SUFFIX_UNITS, _numbered, unique_names
 from .models import ReconcileResult
 from .store import _path_key
 
@@ -128,7 +128,7 @@ def reconcile(store, album_id, folder, requeue=True, *, dry_run=False, checks=No
     if not root.is_dir():
         raise NotADirectoryError(str(root))
     records = store.list_files(album_id)
-    names = unique_names(records)
+    names = unique_names(records, parent=root, reserve=OWNED_SUFFIX_UNITS)
     # Never follow links or inspect nested directories.
     entries = {}
     occupied = set()
@@ -216,7 +216,8 @@ def reconcile(store, album_id, folder, requeue=True, *, dry_run=False, checks=No
                         number = 2
                         while destination.name.casefold() in occupied or not available(destination, record) or (
                                 destination.name.casefold() in reserved and destination.name != name):
-                            destination = root / _numbered(name, number)
+                            destination = root / _numbered(
+                                name, number, parent=root, reserve=OWNED_SUFFIX_UNITS)
                             number += 1
                         # POSIX rename replaces existing files; link/unlink avoids that race.
                         if os.name == 'nt':
