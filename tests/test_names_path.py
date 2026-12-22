@@ -93,6 +93,31 @@ class LongDestinationIntegrationTests(unittest.TestCase):
         self.assertTrue(destination.name.endswith(" [abc]"))
         self.assertLessEqual(_units(destination), MAX_PATH_UNITS)
 
+    def test_deep_root_long_album_and_long_file_generate_together(self):
+        config = SimpleNamespace(download_root=str(self.root))
+        album = Album("abc", "相册" * 200, "https://example.test/a/abc")
+        destination = Path(flows.album_dest(config, album))
+        destination.mkdir(parents=True)
+
+        record = SimpleNamespace(album_id="abc", file_id="1", name="文件" * 200 + ".mp4",
+                                 local_path=None)
+        store = SimpleNamespace(list_files=lambda album_id: [record],
+                                is_local_path_claimed=lambda path, exclude=None: False)
+        target = _target(store, record, destination)
+        part, meta, _ = _partial_paths(target, record)
+
+        self.assertEqual(target.parent, destination)
+        self.assertTrue(target.name.endswith(".mp4"))
+        for path in (destination, target, part, meta):
+            self.assertLessEqual(_units(path), MAX_PATH_UNITS)
+
+        target.write_bytes(b"target")
+        part.write_bytes(b"partial")
+        meta.write_text("{}", encoding="utf-8")
+        self.assertEqual(target.read_bytes(), b"target")
+        self.assertEqual(part.read_bytes(), b"partial")
+        self.assertTrue(meta.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .models import Album, ExportResult, QueueResult, ReconcileResult
-from .names import fit_label, safe_name
+from .names import ALBUM_CHILD_RESERVE_UNITS, fit_label, safe_name
 from .store import file_record
 from .worktypes import WorkContext, ItemResult, OK, FAILED, INTERRUPTED
 
@@ -231,7 +231,8 @@ def album_dest(config, album, store=None) -> str:
     root = Path(config.download_root).expanduser()
     legacy = root / name[:180].rstrip('. ')
     identity = ' [' + safe_name(album.album_id) + ']'
-    destination = root / fit_label(name, root, suffix=identity)
+    destination = root / fit_label(
+        name, root, suffix=identity, reserve=ALBUM_CHILD_RESERVE_UNITS)
     if store is not None and legacy.is_dir():
         records = store.list_files(album.album_id)
         for record in records:

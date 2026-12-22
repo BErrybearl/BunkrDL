@@ -34,6 +34,12 @@ def safe_name(name):
 _NAME_UNITS, _NAME_BYTES = 180 - 40, 240 - 40
 OWNED_SUFFIX_UNITS = 40
 MAX_PATH_UNITS = 259  # Windows MAX_PATH includes the terminating NUL.
+MIN_FILE_STEM_UNITS = 1
+MIN_FILE_EXTENSION_UNITS = 8  # Covers common media and archive extensions.
+# Album directories leave room for one child file plus the separator before it.
+ALBUM_CHILD_RESERVE_UNITS = (
+    OWNED_SUFFIX_UNITS + MIN_FILE_STEM_UNITS + MIN_FILE_EXTENSION_UNITS + 1
+)
 
 
 def _truncate(text, units, octets):
